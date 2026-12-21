@@ -1,0 +1,9 @@
+[package]
+name = "ade-sessions"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ade-state = { path = "../ade-state" }
+ade-term = { path = "../ade-term" }
+ade-usage = { path = "../ade-usage" }

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="64" height="64" shape-rendering="crispEdges">
+  <!-- Miny original CRT-headed robot mascot for Codex sessions -->
+  <!-- Antenna tip & stalk -->
+  <rect x="7" y="0" width="2" height="1" fill="#79BDB1"/>
+  <rect x="7" y="1" width="1" height="2" fill="#8F9A9F"/>
+  <!-- CRT monitor head chassis -->
+  <rect x="3" y="3" width="10" height="1" fill="#C9D0D3"/>
+  <rect x="2" y="4" width="12" height="6" fill="#A9B3B8"/>
+  <rect x="3" y="10" width="10" height="1" fill="#859096"/>
+  <!-- Recessed dark CRT screen -->
+  <rect x="4" y="5" width="8" height="4" fill="#151B1E"/>
+  <!-- Calm pixel face inside CRT -->
+  <rect x="5" y="6" width="1" height="2" fill="#79BDB1"/>
+  <rect x="10" y="6" width="1" height="2" fill="#79BDB1"/>
+  <rect x="7" y="8" width="2" height="1" fill="#79BDB1"/>
+  <!-- Neck & compact robot torso -->
+  <rect x="6" y="11" width="4" height="1" fill="#758086"/>
+  <rect x="5" y="12" width="6" height="2" fill="#9AA4A9"/>
+  <!-- Side arms -->
+  <rect x="3" y="12" width="2" height="1" fill="#859096"/>
+  <rect x="11" y="12" width="2" height="1" fill="#859096"/>
+  <!-- Two pixel feet -->
+  <rect x="5" y="14" width="2" height="2" fill="#6F7A80"/>
+  <rect x="9" y="14" width="2" height="2" fill="#6F7A80"/>
+</svg>

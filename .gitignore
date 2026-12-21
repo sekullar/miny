@@ -1,0 +1,8 @@
+target/
+*.pdb
+crates/*/out/
+.cargo/config.toml
+installer/*.exe
+installer/*.zip
+installer/portable/
+

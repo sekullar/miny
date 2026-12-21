@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="64" height="64" shape-rendering="crispEdges">
+  <!-- Miny original Twin-Arch geometric companion for Gemini/agy sessions -->
+  <!-- 4-band architectural crest echoing agy icon palette -->
+  <rect x="4" y="3" width="2" height="1" fill="#46B87A"/>
+  <rect x="6" y="3" width="2" height="1" fill="#E2B44A"/>
+  <rect x="8" y="3" width="2" height="1" fill="#E0625E"/>
+  <rect x="10" y="3" width="2" height="1" fill="#5598E6"/>
+  <!-- Twin-arch prism body -->
+  <rect x="3" y="4" width="10" height="7" fill="#2A353C"/>
+  <rect x="4" y="4" width="8" height="1" fill="#3B4952"/>
+  <!-- Dark visor window -->
+  <rect x="4" y="6" width="8" height="3" fill="#12171A"/>
+  <!-- Expressive visor eyes -->
+  <rect x="5" y="7" width="2" height="1" fill="#5598E6"/>
+  <rect x="9" y="7" width="2" height="1" fill="#46B87A"/>
+  <!-- Twin arched legs with open center bridge -->
+  <rect x="3" y="11" width="3" height="3" fill="#2A353C"/>
+  <rect x="10" y="11" width="3" height="3" fill="#2A353C"/>
+  <rect x="3" y="14" width="2" height="1" fill="#46B87A"/>
+  <rect x="11" y="14" width="2" height="1" fill="#5598E6"/>
+  <!-- Companion twin node -->
+  <rect x="14" y="5" width="2" height="2" fill="#E2B44A"/>
+</svg>
