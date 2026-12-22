@@ -656,6 +656,7 @@ mod tests {
             scroll_speed_label: "1×".into(),
             can_decrease_scroll_speed: true,
             can_increase_scroll_speed: true,
+            tools_installed: [true; 3],
         });
         let mut dl_set = DisplayList::default();
         let set_layout = crate::render_main_with_terminal(
@@ -685,6 +686,7 @@ mod tests {
             HitTarget::SettingsFontStep(1),
             HitTarget::SettingsScrollSpeedStep(-1),
             HitTarget::SettingsScrollSpeedStep(1),
+            HitTarget::SettingsTool(0),
             HitTarget::SettingsQuotaDisplayMode(QuotaDisplayMode::Used),
             HitTarget::SettingsQuotaDisplayMode(QuotaDisplayMode::Remaining),
             HitTarget::SettingsToggleClaudeStatus,

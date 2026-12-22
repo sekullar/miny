@@ -255,6 +255,36 @@ pub fn draw_focus_ring(dl: &mut DisplayList, theme: &Theme, rect: Rect, radius: 
     });
 }
 
+/// Half period of the text caret blink.
+pub const CARET_BLINK_HALF_MS: u64 = 530;
+
+static CARET_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static CARET_RESET_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn caret_now_ms() -> u64 {
+    CARET_EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+/// Restart the blink so the caret is solid right after the user typed (it stays visible while typing).
+pub fn caret_blink_reset() {
+    CARET_RESET_MS.store(caret_now_ms(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the blinking caret is in its visible phase right now.
+pub fn caret_blink_on() -> bool {
+    let since = caret_now_ms().saturating_sub(CARET_RESET_MS.load(std::sync::atomic::Ordering::Relaxed));
+    (since / CARET_BLINK_HALF_MS).is_multiple_of(2)
+}
+
+/// Time until the caret flips phase (used to sleep exactly until the next repaint).
+pub fn caret_blink_next_change() -> std::time::Duration {
+    let since = caret_now_ms().saturating_sub(CARET_RESET_MS.load(std::sync::atomic::Ordering::Relaxed));
+    std::time::Duration::from_millis(CARET_BLINK_HALF_MS - since % CARET_BLINK_HALF_MS)
+}
+
 /// Draw a crisp vertical text cursor bar in mint (`#79BDB1`).
 pub fn draw_caret(dl: &mut DisplayList, theme: &Theme, x: f32, top_y: f32, height: f32) {
     fill_rect(

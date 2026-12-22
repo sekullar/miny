@@ -34,7 +34,7 @@ use ade_ui::{
     UiState, WelcomeSession, WindowLayout, compute_mascot_hit_rect, compute_scrollbar_geometry,
     format_ram_bytes,
     ministur::{compute_ministur_scroll_metrics_approx, ministur_mascot_stage_rect},
-    sample::{McpPanelData, McpServerOption, McpServerStatus, ViewMode},
+    sample::{McpPanelData, McpServerOption, McpServerStatus, MinisturBlock, ViewMode},
     scrollbar_offset_from_pointer,
     sidebar::active_sidebar_row_y,
     tabs::active_tab_rect,
@@ -81,6 +81,10 @@ pub struct Effects {
     pub terminal_font_scale_changed: bool,
     /// When `Some(initial_dir)`, requests opening the native OS folder picker once on a worker thread.
     pub open_folder_dialog: Option<Option<PathBuf>>,
+    /// Download, verify and stage this update (worker thread), then ask to close Miny.
+    pub start_update: Option<crate::updater::UpdateOffer>,
+    /// Open this official release page in the browser.
+    pub open_url: Option<String>,
 }
 
 impl Effects {
@@ -252,6 +256,12 @@ pub enum AppEvent {
     TerminalWake,
     SampleTick,
     UsageUpdated(Box<UsageSnapshot>),
+    /// A newer official release was found by the background update check.
+    UpdateAvailable(crate::updater::UpdateOffer),
+    /// Result of downloading + verifying + staging the installer.
+    UpdateStaged(Result<(), String>),
+    /// Whether this copy runs from an installed folder (self-update possible).
+    SetUpdateInstallable(bool),
     UsageError(&'static str),
     ClaudeProbeError(&'static str),
     WindowGeometryChanged(WindowPlacement),
@@ -355,6 +365,67 @@ pub fn from_persisted_agent(agent: PersistedAgent) -> ProcessAgent {
         PersistedAgent::Agy => ProcessAgent::Agy,
         PersistedAgent::Shell => ProcessAgent::Shell,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum UpdatePhase {
+    #[default]
+    Idle,
+    Downloading,
+    Staged,
+}
+
+/// Per-session transcript reader state (in memory only).
+struct TranscriptSlot {
+    tail: Option<ade_transcript::TranscriptTail>,
+    next_resolve: Instant,
+    last_refresh: Instant,
+    loaded: bool,
+    /// Blocks built from the last snapshot; rebuilt only when the transcript or the expanded
+    /// rows change, so typing does not re-run Markdown parsing for the whole stream.
+    cached_blocks: Vec<MinisturBlock>,
+    cached_expanded: Vec<usize>,
+    cache_valid: bool,
+}
+/// Which of Claude / Codex / agy can be found on this machine (same lookup the launcher uses).
+pub fn tool_installed_flags() -> [bool; 3] {
+    [ProcessAgent::Claude, ProcessAgent::Codex, ProcessAgent::Agy].map(|agent| {
+        agent
+            .command()
+            .is_some_and(|(name, env_var)| ade_sessions::resolve_agent_executable(name, env_var).is_some())
+    })
+}
+
+/// Fixed PowerShell script that installs (when missing) or signs in a coding agent CLI.
+/// It contains no user input; the only interpolated value is the resolved executable path.
+pub fn tool_script(index: u8, installed_path: Option<&std::path::Path>) -> Option<(ProcessAgent, String)> {
+    const DONE: &str = "; Write-Host ''; Write-Host 'Bitti. Yeni oturumu Miny icinden ac; PATH degistiyse Miny yi yeniden baslat.'";
+    let (agent, install, login_args): (ProcessAgent, &str, &str) = match index {
+        0 => (
+            ProcessAgent::Claude,
+            "if (Get-Command winget -ErrorAction SilentlyContinue) { winget install -e --id Anthropic.ClaudeCode } else { Write-Host 'winget bulunamadi.' }",
+            "auth login",
+        ),
+        1 => (
+            ProcessAgent::Codex,
+            "if (Get-Command npm -ErrorAction SilentlyContinue) { npm install -g @openai/codex } else { Write-Host 'npm bulunamadi: once Node.js kur (winget install OpenJS.NodeJS.LTS).' }",
+            "login",
+        ),
+        2 => (
+            ProcessAgent::Agy,
+            "if (Get-Command winget -ErrorAction SilentlyContinue) { winget install -e --id Google.AntigravityCLI } else { Write-Host 'winget bulunamadi.' }",
+            "login",
+        ),
+        _ => return None,
+    };
+    let script = match installed_path {
+        Some(path) => {
+            let quoted = path.to_string_lossy().replace('\'', "''");
+            format!("& '{quoted}' {login_args}{DONE}")
+        }
+        None => format!("{install}{DONE}"),
+    };
+    Some((agent, script))
 }
 
 /// Neutralise control characters in text that is about to be written to a PTY as a paste.
@@ -616,6 +687,13 @@ pub struct AppModel {
     mcp_hints_cache: HashMap<SessionId, Vec<McpRuntimeHint>>,
     /// Expanded tool row IDs in Ministür per session.
     ministur_expanded_tools: HashMap<SessionId, HashSet<usize>>,
+    /// In-memory transcript readers per session (Ministür only; never persisted, logged or sent).
+    transcript_slots: HashMap<SessionId, TranscriptSlot>,
+    update_offer: Option<crate::updater::UpdateOffer>,
+    update_phase: UpdatePhase,
+    update_dismissed: bool,
+    update_banner_shown: bool,
+    update_installable: bool,
     /// Vertical scroll offset in Ministür per session.
     ministur_scroll: HashMap<SessionId, f32>,
     /// Smooth critically-damped scroll spring in Ministür per session (0 idle frames when settled).
@@ -729,6 +807,12 @@ impl AppModel {
             mcp_restarted_at: HashMap::new(),
             mcp_hints_cache: HashMap::new(),
             ministur_expanded_tools: HashMap::new(),
+            transcript_slots: HashMap::new(),
+            update_offer: None,
+            update_phase: UpdatePhase::Idle,
+            update_dismissed: false,
+            update_banner_shown: false,
+            update_installable: false,
             ministur_scroll: HashMap::new(),
             ministur_scroll_spring: HashMap::new(),
             ministur_last_total_h: HashMap::new(),
@@ -1265,6 +1349,7 @@ impl AppModel {
             scroll_speed_label: self.settings.scroll_speed_label(),
             can_decrease_scroll_speed: self.settings.scroll_speed_pct > min_scroll,
             can_increase_scroll_speed: self.settings.scroll_speed_pct < max_scroll,
+            tools_installed: tool_installed_flags(),
         }
     }
 
@@ -1972,6 +2057,71 @@ impl AppModel {
         earliest
     }
 
+    /// Transcript-backed Ministür blocks for a Claude session, or `None` to fall back to the
+    /// terminal parser. Opens only the active session's own transcript, in memory only.
+    fn transcript_blocks_for(
+        &mut self,
+        sid: SessionId,
+        root_pid: Option<u32>,
+        expanded: &HashSet<usize>,
+    ) -> Option<Vec<MinisturBlock>> {
+        if std::env::var_os("MINY_NO_TRANSCRIPT").is_some() {
+            return None;
+        }
+        let now = self.activity_now();
+        let slot = self
+            .transcript_slots
+            .entry(sid)
+            .or_insert_with(|| TranscriptSlot {
+                tail: None,
+                next_resolve: now,
+                last_refresh: now,
+                loaded: false,
+                cached_blocks: Vec::new(),
+                cached_expanded: Vec::new(),
+                cache_valid: false,
+            });
+        if now >= slot.next_resolve {
+            // Re-resolve every 10 s once found (Claude may have been restarted), 3 s until then.
+            slot.next_resolve = now + Duration::from_secs(if slot.tail.is_some() { 10 } else { 3 });
+            let root = root_pid?;
+            let home = ade_transcript::claude_home()?;
+            let mut pids = vec![root];
+            pids.extend(ade_sessions::descendant_pids(root));
+            let resolved = ade_transcript::find_claude_session(&home, &pids)
+                .and_then(|r| ade_transcript::find_claude_transcript(&home, &r));
+            match resolved {
+                Some(path) => {
+                    let same = slot.tail.as_ref().is_some_and(|t| t.path_matches(&path));
+                    if !same {
+                        slot.tail = Some(ade_transcript::TranscriptTail::open(path));
+                        slot.loaded = false;
+                        slot.cache_valid = false;
+                    }
+                }
+                None => slot.tail = None,
+            }
+        }
+        let tail = slot.tail.as_mut()?;
+        if !slot.loaded || now.duration_since(slot.last_refresh) >= Duration::from_millis(250) {
+            if tail.refresh() || !slot.loaded {
+                slot.cache_valid = false;
+            }
+            slot.last_refresh = now;
+            slot.loaded = true;
+        }
+        if tail.items().is_empty() {
+            return None;
+        }
+        let mut expanded_sorted: Vec<usize> = expanded.iter().copied().collect();
+        expanded_sorted.sort_unstable();
+        if !slot.cache_valid || slot.cached_expanded != expanded_sorted {
+            slot.cached_blocks = crate::transcript_ministur::blocks_from_items(tail.items(), expanded);
+            slot.cached_expanded = expanded_sorted;
+            slot.cache_valid = true;
+        }
+        Some(slot.cached_blocks.clone())
+    }
     fn write_bracketed_payload(session: &ade_sessions::ManagedSession, text: &str) -> bool {
         let Some(terminal) = session.terminal() else {
             return false;
@@ -2029,6 +2179,17 @@ impl AppModel {
             self.ui.toast = Some(Toast {
                 title: "Mesaj gönderilemedi".into(),
                 body: Some("Oturum şu an çalışmıyor; mesajınız giriş kutusunda korundu.".into()),
+                tone: ToastTone::Warning,
+            });
+            return DamageKind::Chrome;
+        }
+
+        // A previous message is still being delivered (waiting for the TUI or for the delayed
+        // Enter): never overwrite it. The new draft stays in the input box.
+        if self.pending_submits.contains_key(&id) {
+            self.ui.toast = Some(Toast {
+                title: "Önceki mesaj gönderiliyor".into(),
+                body: Some("Bir an bekle, sonra tekrar Enter'a bas; mesajın kutuda duruyor.".into()),
                 tone: ToastTone::Warning,
             });
             return DamageKind::Chrome;
@@ -2499,6 +2660,36 @@ impl AppModel {
             }
         }
         self.ui.banner = self.resolve_active_ram_banner();
+        self.update_banner_shown = false;
+        if self.ui.banner.is_none()
+            && !self.update_dismissed
+            && let Some(offer) = &self.update_offer
+        {
+            let (message, primary) = match self.update_phase {
+                UpdatePhase::Downloading => ("Güncelleme indiriliyor…".to_owned(), None),
+                UpdatePhase::Staged => ("Güncelleme hazır: Miny kapanınca kurulacak.".to_owned(), None),
+                UpdatePhase::Idle if self.update_installable => (
+                    format!(
+                        "Miny {} hazır. Güncellersen Miny kapanıp yeniden açılır, oturumların geri yüklenir.",
+                        offer.version
+                    ),
+                    Some("Şimdi güncelle".to_owned()),
+                ),
+                UpdatePhase::Idle => (
+                    format!("Miny {} yayınlandı.", offer.version),
+                    Some("Sürümü aç".to_owned()),
+                ),
+            };
+            self.ui.banner = Some(Banner {
+                tone: BannerTone::Info,
+                icon: "info".into(),
+                message,
+                primary_btn: primary,
+                secondary_btn: Some("Sonra".into()),
+                right_tag: Some(format!("v{} → v{}", crate::updater::current_version(), offer.version)),
+            });
+            self.update_banner_shown = true;
+        }
         self.refresh_open_settings_panel();
 
         let before_claude_popover = self.ui.claude_popover.clone();
@@ -2536,6 +2727,9 @@ impl AppModel {
         self.ui.agy_popover = next_popover;
         self.ui.claude_popover = next_claude_popover;
 
+        if self.settings.view_mode != PersistedViewMode::Ministur && !self.transcript_slots.is_empty() {
+            self.transcript_slots.clear();
+        }
         self.ui.content = if self.active_session.is_none() {
             MainContent::Welcome {
                 sessions: self
@@ -2603,6 +2797,25 @@ impl AppModel {
                         now_act,
                     );
                     crate::ministur_parse::reconcile_activity(&mut parsed, live_working);
+                    if agent_kind == ProcessAgent::Claude
+                        && let Some(mut transcript_blocks) =
+                            self.transcript_blocks_for(sid, root_pid, &expanded)
+                    {
+                        // Keep the live Thinking / approval blocks the terminal still shows at the end.
+                        let mut live_tail: Vec<MinisturBlock> = Vec::new();
+                        for b in parsed.data.blocks.iter().rev() {
+                            match b {
+                                MinisturBlock::Thinking(_) | MinisturBlock::ApprovalCard { .. } => {
+                                    live_tail.push(b.clone());
+                                }
+                                _ => break,
+                            }
+                        }
+                        live_tail.reverse();
+                        transcript_blocks.extend(live_tail);
+                        parsed.data.blocks = transcript_blocks;
+                        parsed.has_real_messages = true;
+                    }
                     let has_real_messages = parsed.has_real_messages;
                     let parsed_model = parsed.parsed_model.clone();
                     let mut data = parsed.data;
@@ -2987,6 +3200,43 @@ impl AppModel {
                 Effects::damage(DamageKind::Chrome)
             }
             AppEvent::CloseRequested => self.request_app_close(),
+            AppEvent::SetUpdateInstallable(v) => {
+                self.update_installable = v;
+                Effects::damage(DamageKind::None)
+            }
+            AppEvent::UpdateAvailable(offer) => {
+                if self.update_offer.as_ref().map(|o| &o.version) != Some(&offer.version) {
+                    self.update_dismissed = false;
+                    self.update_phase = UpdatePhase::Idle;
+                }
+                self.update_offer = Some(offer);
+                self.sync_ui();
+                Effects::damage(DamageKind::Chrome)
+            }
+            AppEvent::UpdateStaged(result) => match result {
+                Ok(()) => {
+                    self.update_phase = UpdatePhase::Staged;
+                    self.ui.toast = Some(Toast {
+                        title: "Güncelleme hazır".into(),
+                        body: Some("Miny kapanınca kurulacak ve yeniden açılacak.".into()),
+                        tone: ToastTone::Info,
+                    });
+                    self.sync_ui();
+                    let mut eff = self.request_app_close();
+                    eff.damage = DamageKind::Chrome;
+                    eff
+                }
+                Err(err) => {
+                    self.update_phase = UpdatePhase::Idle;
+                    self.ui.toast = Some(Toast {
+                        title: "Güncelleme başarısız".into(),
+                        body: Some(err),
+                        tone: ToastTone::Error,
+                    });
+                    self.sync_ui();
+                    Effects::damage(DamageKind::Chrome)
+                }
+            },
             AppEvent::TerminalWake => {
                 let now_act = self.activity_now();
                 let submit_flushed = self.tick_ministur_submit_if_due(now_act);
@@ -4561,6 +4811,31 @@ impl AppModel {
                 });
                 Effects::damage(DamageKind::Chrome)
             }
+            HitTarget::BannerPrimary if self.update_banner_shown => {
+                let Some(offer) = self.update_offer.clone() else {
+                    return Effects::damage(DamageKind::None);
+                };
+                if self.update_installable {
+                    self.update_phase = UpdatePhase::Downloading;
+                    self.sync_ui();
+                    Effects {
+                        damage: DamageKind::Chrome,
+                        start_update: Some(offer),
+                        ..Effects::default()
+                    }
+                } else {
+                    Effects {
+                        damage: DamageKind::None,
+                        open_url: Some(offer.page_url),
+                        ..Effects::default()
+                    }
+                }
+            }
+            HitTarget::BannerSecondary if self.update_banner_shown => {
+                self.update_dismissed = true;
+                self.sync_ui();
+                Effects::damage(DamageKind::Chrome)
+            }
             HitTarget::BannerPrimary => {
                 if let Some(id) = self.active_session {
                     match self.restart_session_with_continue(id, None) {
@@ -4717,6 +4992,61 @@ impl AppModel {
                     !self.settings.agy_auto_refresh_on_startup;
                 self.mark_state_dirty();
                 self.refresh_open_settings_panel();
+                Effects::damage(DamageKind::Chrome)
+            }
+            HitTarget::SettingsTool(index) => {
+                let installed = index < 3 && tool_installed_flags()[index as usize];
+                let path = if installed {
+                    [ProcessAgent::Claude, ProcessAgent::Codex, ProcessAgent::Agy]
+                        .get(index as usize)
+                        .and_then(|a| a.command())
+                        .and_then(|(name, env_var)| ade_sessions::resolve_agent_executable(name, env_var))
+                } else {
+                    None
+                };
+                let Some((agent, script)) = tool_script(index, path.as_deref()) else {
+                    return Effects::damage(DamageKind::None);
+                };
+                let cwd = std::env::var_os("USERPROFILE")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let config = self.terminal_config();
+                match self.manager.spawn_fake_with_config(
+                    ProcessAgent::Shell,
+                    cwd,
+                    "powershell.exe",
+                    ["-NoLogo", "-NoExit", "-Command", script.as_str()]
+                        .map(Into::into)
+                        .to_vec(),
+                    config,
+                ) {
+                    Ok(id) => {
+                        self.views.insert(
+                            id,
+                            TerminalView::new(id, self.default_cols, self.default_rows),
+                        );
+                        self.active_session = Some(id);
+                        self.ui.settings_panel = None;
+                        self.ui.toast = Some(Toast {
+                            title: format!(
+                                "{} {}",
+                                agent.label(),
+                                if installed { "girişi" } else { "kurulumu" }
+                            ),
+                            body: Some("Adımlar yeni bir kabuk oturumunda çalışıyor.".into()),
+                            tone: ToastTone::Info,
+                        });
+                        self.mark_state_dirty();
+                        self.sync_ui();
+                    }
+                    Err(msg) => {
+                        self.ui.toast = Some(Toast {
+                            title: "Oturum başlatılamadı".into(),
+                            body: Some(msg),
+                            tone: ToastTone::Error,
+                        });
+                    }
+                }
                 Effects::damage(DamageKind::Chrome)
             }
             HitTarget::SettingsToggleMascots => {
@@ -5760,6 +6090,23 @@ mod tests {
     use std::sync::Mutex;
 
     static MODEL_PTY_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn tool_script_installs_when_missing_and_signs_in_when_found() {
+        let (agent, install) = tool_script(0, None).expect("claude");
+        assert_eq!(agent, ProcessAgent::Claude);
+        assert!(install.contains("winget install -e --id Anthropic.ClaudeCode"));
+        let (_, codex) = tool_script(1, None).expect("codex");
+        assert!(codex.contains("npm install -g @openai/codex"));
+        let (_, agy) = tool_script(2, None).expect("agy");
+        assert!(agy.contains("Google.AntigravityCLI"));
+        let path = std::path::Path::new(r"C:\Users\o'brien\claude.exe");
+        let (_, login) = tool_script(0, Some(path)).expect("login");
+        assert!(login.starts_with("& 'C:"));
+        assert!(login.contains("o''brien"), "single quotes must be doubled: {login}");
+        assert!(login.contains("auth login"));
+        assert!(tool_script(3, None).is_none());
+    }
 
     #[test]
     fn sanitize_paste_text_blocks_bracketed_paste_escape_and_controls() {
@@ -7885,6 +8232,139 @@ mod tests {
         }
 
         model.manager.terminate_all();
+    }
+
+    #[test]
+    fn update_banner_flow_installable_and_portable() {
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let offer = crate::updater::UpdateOffer {
+            version: "9.9.9".into(),
+            asset_url: "https://github.com/sekullar/miny/releases/download/v9.9.9/Miny-Setup-9.9.9.exe"
+                .into(),
+            asset_name: "Miny-Setup-9.9.9.exe".into(),
+            sha256: Some("a".repeat(64)),
+            page_url: "https://github.com/sekullar/miny/releases/tag/v9.9.9".into(),
+        };
+        // Portable / dev copy: the primary button opens the release page.
+        let mut model = AppModel::new(Arc::new(|| {}));
+        model.reduce(AppEvent::UpdateAvailable(offer.clone()));
+        let b = model.ui.banner.clone().expect("update banner");
+        assert_eq!(b.tone, BannerTone::Info);
+        assert_eq!(b.primary_btn.as_deref(), Some("Sürümü aç"));
+        assert!(b.right_tag.as_deref().unwrap().ends_with("→ v9.9.9"));
+        let eff = model.reduce(AppEvent::Hit {
+            target: HitTarget::BannerPrimary,
+            pointer_logical: (10.0, 10.0),
+        });
+        assert_eq!(eff.open_url.as_deref(), Some(offer.page_url.as_str()));
+        assert!(eff.start_update.is_none());
+        // "Sonra" dismisses the banner.
+        model.reduce(AppEvent::Hit {
+            target: HitTarget::BannerSecondary,
+            pointer_logical: (10.0, 10.0),
+        });
+        assert!(model.ui.banner.is_none());
+
+        // Installed copy: the primary button starts the staged update, banner shows progress.
+        let mut model = AppModel::new(Arc::new(|| {}));
+        model.reduce(AppEvent::SetUpdateInstallable(true));
+        model.reduce(AppEvent::UpdateAvailable(offer.clone()));
+        assert_eq!(
+            model.ui.banner.as_ref().and_then(|b| b.primary_btn.as_deref()),
+            Some("Şimdi güncelle")
+        );
+        let eff = model.reduce(AppEvent::Hit {
+            target: HitTarget::BannerPrimary,
+            pointer_logical: (10.0, 10.0),
+        });
+        assert_eq!(eff.start_update.as_ref().map(|o| o.version.as_str()), Some("9.9.9"));
+        let b = model.ui.banner.clone().expect("progress banner");
+        assert!(b.primary_btn.is_none(), "no button while downloading");
+        assert!(b.message.contains("indiriliyor"));
+        // A failed stage restores the offer and shows an error toast.
+        model.reduce(AppEvent::UpdateStaged(Err("kötü".into())));
+        assert!(model.ui.toast.as_ref().is_some_and(|t| t.tone == ToastTone::Error));
+        assert_eq!(
+            model.ui.banner.as_ref().and_then(|b| b.primary_btn.as_deref()),
+            Some("Şimdi güncelle")
+        );
+        // A successful stage asks Miny to close so the helper can install.
+        model.reduce(AppEvent::Hit {
+            target: HitTarget::BannerPrimary,
+            pointer_logical: (10.0, 10.0),
+        });
+        let eff = model.reduce(AppEvent::UpdateStaged(Ok(())));
+        assert!(eff.exit_app || model.ui.confirm.is_some(), "close flow must start");
+    }
+
+    #[test]
+    fn ministur_uses_the_claude_transcript_and_releases_it_outside_ministur() {
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("miny-transcript-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let mut model = AppModel::new(Arc::new(|| {}));
+        model.reduce(AppEvent::SpawnCustom {
+            agent: ProcessAgent::Claude,
+            cwd: cwd.clone(),
+            program: "cmd.exe".into(),
+            args: vec!["/C".into(), "ping -n 20 127.0.0.1 >NUL".into()],
+        });
+        let sid = model.active_session.unwrap();
+        let root = model.manager.session(sid).unwrap().root_pid().expect("root pid");
+        // Fixture: sessions\<pid>.json + projects\<encoded cwd>\<id>.jsonl (synthetic content).
+        std::fs::write(
+            home.join("sessions").join(format!("{root}.json")),
+            format!(
+                r#"{{"pid":{root},"sessionId":"test-session-1","cwd":{:?},"status":"idle"}}"#,
+                cwd.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let proj = home
+            .join("projects")
+            .join(ade_transcript::encode_project_dir(&cwd.to_string_lossy()));
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("test-session-1.jsonl"),
+            concat!(
+                r#"{"type":"user","message":{"content":"TRANSCRIPT_PROMPT_42"}}"#,
+                "\n",
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"TRANSCRIPT_ANSWER_42"}]}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        unsafe { std::env::set_var("MINY_CLAUDE_HOME", &home) };
+        model.settings.view_mode = PersistedViewMode::Ministur;
+        model.sync_ui();
+        let has = |model: &AppModel, needle: &str| match &model.ui.content {
+            MainContent::Ministur(data) => data.blocks.iter().any(|b| match b {
+                MinisturBlock::UserBubble(t) => t.contains(needle),
+                MinisturBlock::Paragraph(spans) => spans.iter().any(|s| s.text.contains(needle)),
+                _ => false,
+            }),
+            _ => false,
+        };
+        assert!(has(&model, "TRANSCRIPT_PROMPT_42"), "user message from transcript");
+        assert!(has(&model, "TRANSCRIPT_ANSWER_42"), "assistant text from transcript");
+        assert!(!model.transcript_slots.is_empty());
+        // Code view: the reader (and its in-memory content) is released.
+        model.settings.view_mode = PersistedViewMode::Code;
+        model.sync_ui();
+        assert!(model.transcript_slots.is_empty(), "no transcript kept outside Ministür");
+        // Kill switch.
+        model.settings.view_mode = PersistedViewMode::Ministur;
+        unsafe { std::env::set_var("MINY_NO_TRANSCRIPT", "1") };
+        model.sync_ui();
+        assert!(!has(&model, "TRANSCRIPT_PROMPT_42"), "MINY_NO_TRANSCRIPT must disable reading");
+        unsafe {
+            std::env::remove_var("MINY_NO_TRANSCRIPT");
+            std::env::remove_var("MINY_CLAUDE_HOME");
+        }
+        model.manager.terminate_all();
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

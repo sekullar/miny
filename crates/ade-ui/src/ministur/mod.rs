@@ -4,7 +4,9 @@ mod blocks;
 mod cards;
 mod measure;
 
-use ade_core::{Command, CpuPainter, DisplayList, FontFamily, Rect, TextAlign, Weight};
+use ade_core::{
+    Command, CpuPainter, DisplayList, FontFamily, Gradient, Rect, TextAlign, Weight,
+};
 
 use crate::hit::HitTarget;
 use crate::layout::{TextMeasure, measure_width};
@@ -24,14 +26,14 @@ use crate::scrollbar::{
 };
 use crate::theme::{
     FONT_BODY, FONT_MINISTUR_BODY, FONT_MONO_SMALL, FONT_SMALL, R_BADGE, R_BUBBLE, R_MED_BTN,
-    R_SMALL_BTN, Theme, with_alpha,
+    R_SMALL_BTN, Theme, uniform_radii, with_alpha,
 };
 
 use self::blocks::draw_block;
 use self::cards::compute_approval_button_rects;
 use self::measure::{
     measure_block_height, measure_session_strip_height, measure_tool_row_height,
-    wrap_lines_measured,
+    wrap_composer_lines,
 };
 
 pub const MINISTUR_INPUT_HEIGHT: f32 = 106.0;
@@ -416,6 +418,23 @@ pub fn draw_ministur_view_animated_with_scroll(
             y += *h + gap;
         }
         dl.push(Command::PopClip);
+
+        // Soft fade where the stream scrolls under the top edge, so lines are never sliced flat.
+        if total_h > stream_rect.h {
+            let fade_h = 22.0_f32.min(stream_rect.h * 0.25);
+            dl.push(Command::GradientRect {
+                rect: Rect::new(stream_rect.x, stream_rect.y, stream_rect.w, fade_h),
+                radii: uniform_radii(0.0),
+                gradient: Gradient {
+                    from: (0.0, stream_rect.y),
+                    to: (0.0, stream_rect.y + fade_h),
+                    stops: vec![
+                        (0.0, theme.colors.bg_zemin),
+                        (1.0, with_alpha(theme.colors.bg_zemin, 0.0)),
+                    ],
+                },
+            });
+        }
 
         let metrics = ScrollMetrics {
             total: if total_h > stream_rect.h {
@@ -879,7 +898,7 @@ fn draw_ministur_composer(
         .floor()
         .max(2.0) as usize;
     if let Some(typed) = data.composer_text.as_deref() {
-        let lines = wrap_lines_measured(
+        let lines = wrap_composer_lines(
             painter,
             typed,
             text_w,
@@ -907,7 +926,7 @@ fn draw_ministur_composer(
                     Some(text_w),
                 );
             }
-            if idx + 1 == visible_slice.len() {
+            if idx + 1 == visible_slice.len() && crate::primitives::caret_blink_on() {
                 let lw = if line.is_empty() {
                     0.0
                 } else {
@@ -944,6 +963,14 @@ fn draw_ministur_composer(
             TextAlign::Left,
             Some(text_w),
         );
+        if crate::primitives::caret_blink_on() {
+            fill_rect(
+                dl,
+                Rect::new(in_rect.x + 13.0, in_rect.y + 15.0 + attach_offset, 1.5, 16.0),
+                c.accent_nane,
+                0.5,
+            );
+        }
     }
 
     // Chip bar + "Gönder" button

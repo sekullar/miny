@@ -159,6 +159,7 @@ fn generate_modal_centering_proofs(root: &Path) {
         scroll_speed_label: "1×".into(),
         can_decrease_scroll_speed: true,
         can_increase_scroll_speed: true,
+        tools_installed: [true; 3],
     });
 
     let mut mcp_state = ade_ui::sample::ui_state_code();
@@ -660,6 +661,7 @@ fn generate_all_theme_pngs(root: &Path) {
             scroll_speed_label: "1×".into(),
             can_decrease_scroll_speed: true,
             can_increase_scroll_speed: true,
+            tools_installed: [true; 3],
         });
         render_state_png(
             root,

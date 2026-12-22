@@ -438,6 +438,10 @@ fn trim_glued_rule_head(s: &str) -> &str {
 }
 
 /// Parse inline `` `code` `` spans inside a paragraph line.
+pub(crate) fn parse_inline_spans_pub(text: &str) -> Vec<StyledSpan> {
+    parse_inline_spans(text)
+}
+
 fn parse_inline_spans(text: &str) -> Vec<StyledSpan> {
     let mut spans = Vec::new();
     let mut buf = String::new();

@@ -1454,8 +1454,9 @@ pub fn draw_toast_animated(
 #[derive(Debug, Clone, Copy)]
 pub struct SettingsPanelLayout {
     pub card: Rect,
-    pub group_headers: [(Rect, &'static str); 3],
-    pub rows: [Rect; 11],
+    pub group_headers: [(Rect, &'static str); 4],
+    pub rows: [Rect; 12],
+    pub tool_btns: [Rect; 3],
     pub view_code: Rect,
     pub view_ministur: Rect,
     pub theme_swatches: [Rect; 6],
@@ -1486,17 +1487,18 @@ pub fn compute_settings_panel_layout(layout: &WindowLayout) -> SettingsPanelLayo
     let group_h = 18.0;
     let group_gap_above = 8.0;
     let group_gap_below = 4.0;
-    let row_h = 34.0;
-    let theme_row_h = 56.0;
+    let row_h = 32.0;
+    let theme_row_h = 54.0;
     let row_gap = 4.0;
     // Group 0 (Görünüm): 3 rows (row 1 = theme_row_h) -> 2*34 + 56 + 2*4 = 132
     // Group 1 (Kota): 4 rows -> 4*34 + 3*4 = 148
     // Group 2 (Gelişmiş): 4 rows -> 4*34 + 3*4 = 148
-    let groups_total_h = (group_h + group_gap_below) * 3.0
-        + group_gap_above * 2.0
+    let groups_total_h = (group_h + group_gap_below) * 4.0
+        + group_gap_above * 3.0
         + (row_h * 2.0 + theme_row_h + row_gap * 2.0)
         + (row_h * 4.0 + row_gap * 3.0)
-        + (row_h * 4.0 + row_gap * 3.0);
+        + (row_h * 4.0 + row_gap * 3.0)
+        + row_h;
     let footer_h = 32.0;
     let desired_h = pad + header_h + 10.0 + groups_total_h + 12.0 + footer_h + pad;
 
@@ -1510,8 +1512,9 @@ pub fn compute_settings_panel_layout(layout: &WindowLayout) -> SettingsPanelLayo
         (Rect::default(), "Görünüm"),
         (Rect::default(), "Kota"),
         (Rect::default(), "Gelişmiş"),
+        (Rect::default(), "Araçlar"),
     ];
-    let mut rows = [Rect::default(); 11];
+    let mut rows = [Rect::default(); 12];
 
     // Group 0: Görünüm (rows 0, 1, 2)
     group_headers[0].0 = Rect::new(inner_x + 2.0, y, inner_w - 4.0, group_h);
@@ -1538,6 +1541,12 @@ pub fn compute_settings_panel_layout(layout: &WindowLayout) -> SettingsPanelLayo
         *row = Rect::new(inner_x, y, inner_w, row_h);
         y += row_h + if idx < 3 { row_gap } else { 0.0 };
     }
+
+    // Group 3: Araçlar (row 11)
+    y += group_gap_above;
+    group_headers[3].0 = Rect::new(inner_x + 2.0, y, inner_w - 4.0, group_h);
+    y += group_h + group_gap_below;
+    rows[11] = Rect::new(inner_x, y, inner_w, row_h);
 
     let ctrl_h = 26.0;
     let row_ctrl_y = |r: Rect| r.y + (r.h - ctrl_h) * 0.5;
@@ -1625,6 +1634,18 @@ pub fn compute_settings_panel_layout(layout: &WindowLayout) -> SettingsPanelLayo
     // Row 10 (Gelişmiş): Açılışta oturumları geri yükle
     let restore_toggle = Rect::new(right_x - toggle_w, row_ctrl_y(rows[10]), toggle_w, ctrl_h);
 
+    // Row 11 (Araçlar): three install / sign-in buttons (Claude, Codex, agy)
+    let tool_w = 92.0;
+    let mut tool_btns = [Rect::default(); 3];
+    for (i, slot) in tool_btns.iter_mut().enumerate() {
+        *slot = Rect::new(
+            right_x - (3 - i) as f32 * tool_w - (2 - i) as f32 * 4.0,
+            row_ctrl_y(rows[11]),
+            tool_w,
+            ctrl_h,
+        );
+    }
+
     let close_w = 92.0;
     let close_y = card.y + card.h - pad - footer_h;
     let close_btn = Rect::new(inner_x + inner_w - close_w, close_y, close_w, footer_h);
@@ -1633,6 +1654,7 @@ pub fn compute_settings_panel_layout(layout: &WindowLayout) -> SettingsPanelLayo
         card,
         group_headers,
         rows,
+        tool_btns,
         view_code,
         view_ministur,
         theme_swatches,
@@ -1768,6 +1790,7 @@ pub fn draw_settings_panel_animated(
         "Kaydırma hızı",
         "RAM uyarı eşiği",
         "Açılışta oturumları geri yükle",
+        "Kurulum ve giriş",
     ];
 
     for (idx, row) in sl.rows.iter().enumerate() {
@@ -2279,6 +2302,42 @@ pub fn draw_settings_panel_animated(
         true,
         HitTarget::SettingsToggleRestore,
     );
+
+    // Araçlar: [Claude · Kur|Giriş] [Codex · ...] [agy · ...]
+    for (i, (name, rect)) in ["Claude", "Codex", "agy"].iter().zip(sl.tool_btns).enumerate() {
+        let installed = data.tools_installed[i];
+        let target = HitTarget::SettingsTool(i as u8);
+        let im = motion_of(motion, &target);
+        let vis = draw_interactive_surface(
+            dl,
+            theme,
+            rect,
+            R_SMALL_BTN,
+            if installed { c.bg_kuyu } else { c.accent_nane_zemin },
+            if installed { c.hover_yuzey } else { c.accent_nane_zemin_arti },
+            c.press_yuzey,
+            if installed { c.hover_border } else { c.accent_nane },
+            im,
+            0.0,
+            false,
+        );
+        let label = format!("{name} · {}", if installed { "Giriş" } else { "Kur" });
+        draw_text_centered(
+            dl,
+            painter,
+            &label,
+            vis.x + vis.w * 0.5,
+            vis.y,
+            vis.h,
+            FONT_SMALL,
+            FontFamily::Ui,
+            if installed { Weight::Regular } else { Weight::Bold },
+            if installed { c.text_govde } else { c.accent_nane },
+            TextAlign::Center,
+            None,
+        );
+    }
+
 
     // Footer hint + close button
     draw_text_centered(

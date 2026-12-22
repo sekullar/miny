@@ -60,7 +60,7 @@ Mimari notları [`docs/`](docs/) altında (mimari, display-list API, ölçümler
 
 ## Gizlilik
 
-Miny tamamen senin makinende çalışır. Ajan kimlik bilgilerini ya da token'larını okumaz, kendi başına ağa hiçbir şey göndermez (tek isteğe bağlı ağ çağrısı `agy usage`'ın kendi yaptığı, açılışta ya da istek üzerine), yalnızca izin verilen alanları (ajan türü, klasör, başlık, pencere ve ayar durumu, son bilinen kota sayıları) saklar. Sohbet metni Miny tarafından diske asla yazılmaz.
+Miny tamamen senin makinende çalışır. Ajan kimlik bilgilerini ya da token'larını okumaz ve senin hakkında hiçbir şey göndermez. Tek ağ istekleri: agy CLI'ın kendi yaptığı `agy usage` çağrısı (açılışta ya da istek üzerine) ve yeni Miny sürümü var mı diye GitHub Releases API'ye yapılan tek istek (en fazla 12 saatte bir; kapatmak için `MINY_NO_UPDATE_CHECK=1`). Güncellemeler yalnızca bu deponun sürümlerinden indirilir ve kurulmadan önce sürüm notundaki SHA-256 ile doğrulanır. Miny yalnızca izin verilen alanları (ajan türü, klasör, başlık, pencere ve ayar durumu, son bilinen kota sayıları) saklar. Sohbet metni Miny tarafından diske asla yazılmaz.
 
 ## Lisans ve notlar
 

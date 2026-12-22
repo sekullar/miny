@@ -2074,6 +2074,7 @@ fn mark_target_region(target: &HitTarget, dmg: &mut MotionDamage) {
         | HitTarget::SettingsQuotaDisplayMode(_)
         | HitTarget::SettingsToggleMascots
         | HitTarget::SettingsScrollSpeedStep(_)
+        | HitTarget::SettingsTool(_)
         | HitTarget::QuotaPopover
         | HitTarget::PickerAgent(_)
         | HitTarget::PickerFolder
@@ -2381,6 +2382,7 @@ mod tests {
             scroll_speed_label: "1×".into(),
             can_decrease_scroll_speed: true,
             can_increase_scroll_speed: true,
+            tools_installed: [true; 3],
         });
         assert!(!ctrl.set_pointer_hover(Some(HitTarget::SettingsRamStep(-1)), Some(btn_rect), &ui));
         assert!(!ctrl.set_pointer_pressed(Some(HitTarget::SettingsFontStep(1)), Some(btn_rect), &ui));
@@ -2434,6 +2436,7 @@ mod tests {
             scroll_speed_label: "1×".into(),
             can_decrease_scroll_speed: true,
             can_increase_scroll_speed: true,
+            tools_installed: [true; 3],
         });
 
         let samples = HitTarget::all_variant_samples();

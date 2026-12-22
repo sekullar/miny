@@ -97,6 +97,8 @@ pub enum HitTarget {
     SettingsToggleMascots,
     /// Settings panel scroll speed multiplier step (`-1` slower, `+1` faster).
     SettingsScrollSpeedStep(i8),
+    /// Settings panel agent tool button (`0` Claude, `1` Codex, `2` agy): install when missing, otherwise sign in.
+    SettingsTool(u8),
     /// Ministür composer `"Gönder"` button.
     MinisturSend,
     /// Ministür expandable tool row toggle (indexed by `MinisturToolRow::id`).
@@ -255,6 +257,7 @@ impl HitTarget {
             HitTarget::SettingsQuotaDisplayMode(QuotaDisplayMode::Used),
             HitTarget::SettingsToggleMascots,
             HitTarget::SettingsScrollSpeedStep(1),
+            HitTarget::SettingsTool(0),
             HitTarget::MinisturSend,
             HitTarget::MinisturToolToggle(0),
             HitTarget::MinisturApproveAllow,
@@ -380,9 +383,18 @@ fn build_hit_map<M: TextMeasure>(
         map.push(tab.close_rect, HitTarget::TabClose(tab.index));
     }
     map.push(tl.new_tab, HitTarget::NewTab);
-    map.push(tl.window_buttons.minimize, HitTarget::WindowMinimize);
-    map.push(tl.window_buttons.maximize, HitTarget::WindowMaximize);
-    map.push(tl.window_buttons.close, HitTarget::WindowClose);
+    // Window controls get a generous, contiguous hit area: full title-bar height (including the
+    // top margin, so a flick to the screen edge works) and the close button reaches the window edge.
+    // The drawn buttons keep their compact size.
+    {
+        let wb = tl.window_buttons;
+        let top = 0.0;
+        let bottom = layout.tab_bar.y + layout.tab_bar.h + layout.margins.gap * 0.5;
+        let band = |x0: f32, x1: f32| Rect::new(x0, top, (x1 - x0).max(0.0), bottom - top);
+        map.push(band(wb.minimize.x, wb.maximize.x - 1.0), HitTarget::WindowMinimize);
+        map.push(band(wb.maximize.x - 1.0, wb.close.x - 1.0), HitTarget::WindowMaximize);
+        map.push(band(wb.close.x - 1.0, layout.width), HitTarget::WindowClose);
+    }
 
     // 3. Session header: Code / Ministür toggle + optional Claude MCP pill
     let toggle = compute_session_header_toggle(measurer, layout.session_header);
@@ -634,6 +646,9 @@ fn build_hit_map<M: TextMeasure>(
         map.push(sl.mascots_toggle, HitTarget::SettingsToggleMascots);
         map.push(sl.scroll_dec, HitTarget::SettingsScrollSpeedStep(-1));
         map.push(sl.scroll_inc, HitTarget::SettingsScrollSpeedStep(1));
+        for (i, r) in sl.tool_btns.iter().enumerate() {
+            map.push(*r, HitTarget::SettingsTool(i as u8));
+        }
         map.push(sl.close_btn, HitTarget::SettingsClose);
     }
 

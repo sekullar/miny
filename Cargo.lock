@@ -20,12 +20,13 @@ checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
 
 [[package]]
 name = "ade-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ade-core",
  "ade-sessions",
  "ade-state",
  "ade-term",
+ "ade-transcript",
  "ade-ui",
  "ade-usage",
  "softbuffer",
@@ -34,7 +35,7 @@ dependencies = [
 
 [[package]]
 name = "ade-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fontdue",
  "tiny-skia 0.12.0",
@@ -43,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "ade-sessions"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ade-state",
  "ade-term",
@@ -52,25 +53,29 @@ dependencies = [
 
 [[package]]
 name = "ade-state"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "ade-term"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "alacritty_terminal",
 ]
 
 [[package]]
+name = "ade-transcript"
+version = "0.1.1"
+
+[[package]]
 name = "ade-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ade-core",
 ]
 
 [[package]]
 name = "ade-usage"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "adler2"
@@ -835,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "miny-status"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "miow"

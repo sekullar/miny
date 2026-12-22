@@ -85,7 +85,7 @@ pub const MASCOT_SLEEP_AFTER_SECS: f32 = 18.0;
 /// so roaming mascots NEVER overlap conversation text blocks.
 pub const MASCOT_STAGE_H: f32 = 58.0;
 /// Logical sprite size on the roaming stage.
-pub const MASCOT_STAGE_SPRITE_SIZE: f32 = 44.0;
+pub const MASCOT_STAGE_SPRITE_SIZE: f32 = 48.0;
 
 /// Autonomous behavior state of a roaming Ministür mascot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -504,7 +504,7 @@ pub fn compute_mascot_hit_rect(stage_rect: Rect, pose: MascotPose) -> Rect {
     let pad_x = 10.0_f32;
     let travel_w = (stage_rect.w - sprite - pad_x * 2.0).max(0.0);
     let x = (stage_rect.x + pad_x + pose.x_norm.clamp(0.0, 1.0) * travel_w).round();
-    let base_y = (stage_rect.y + stage_rect.h - sprite - 6.0).round();
+    let base_y = (stage_rect.y + stage_rect.h - sprite + 2.0).round();
     // Include generous vertical headroom for hops + floating status/zZz/heart badges
     Rect::new(x - 10.0, (base_y - 18.0).max(stage_rect.y - 12.0), sprite + 20.0, sprite + 24.0)
 }
@@ -535,7 +535,7 @@ pub fn draw_mascot_roaming_stage(
     let pad_x = 10.0_f32;
     let travel_w = (stage_rect.w - sprite - pad_x * 2.0).max(0.0);
     let sx = (stage_rect.x + pad_x + pose.x_norm.clamp(0.0, 1.0) * travel_w).round();
-    let base_y = (stage_rect.y + stage_rect.h - sprite - 6.0).round();
+    let base_y = (stage_rect.y + stage_rect.h - sprite + 2.0).round();
     let sy = (base_y + pose.hop_y).round();
 
     // Soft ground contact shadow that narrows slightly while airborne

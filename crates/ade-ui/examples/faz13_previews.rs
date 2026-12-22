@@ -411,6 +411,7 @@ fn main() {
             scroll_speed_label: "1×".into(),
             can_decrease_scroll_speed: true,
             can_increase_scroll_speed: true,
+            tools_installed: [true; 3],
         });
         render_state_png(
             &root,

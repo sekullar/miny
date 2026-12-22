@@ -4,6 +4,8 @@ mod folder_path;
 mod folder_picker;
 mod ministur_parse;
 mod model;
+mod transcript_ministur;
+mod updater;
 mod usage_bridge;
 mod window_bounds;
 
@@ -53,6 +55,8 @@ enum Wake {
     AgyUsage(Result<AgyQuotaSnapshot, AgyFetchError>),
     ClaudeUsageProbe(Result<ade_usage::ClaudeQuotaSummary, ade_usage::ClaudeProbeError>),
     FolderPicked(folder_picker::FolderPickOutcome),
+    UpdateCheck(Result<Option<updater::UpdateOffer>, String>),
+    UpdateStaged(Result<(), String>),
 }
 
 #[cfg(test)]
@@ -95,6 +99,7 @@ struct App {
     last_wake: Instant,
     wake_burst: u8,
     stream_mode_until: Instant,
+    last_caret_on: bool,
     last_ram_sample: Instant,
     last_usage_poll: Instant,
     frame_count: u64,
@@ -484,6 +489,46 @@ impl App {
         }
     }
 
+    /// Background update check: one GitHub request, at most every 12 h (see `updater`).
+    fn spawn_update_check(&self) {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        if cfg!(test) || STARTED.swap(true, Ordering::AcqRel) || updater::disabled() {
+            return;
+        }
+        let proxy = self.proxy.clone();
+        let _ = std::thread::Builder::new()
+            .name("miny-update-check".into())
+            .spawn(move || {
+                // Stay out of the way of start-up work.
+                std::thread::sleep(Duration::from_secs(25));
+                if !updater::check_due() {
+                    return;
+                }
+                let _ = proxy.send_event(Wake::UpdateCheck(updater::fetch_latest()));
+            });
+    }
+
+    /// Download + verify + stage the installer on a worker thread.
+    fn spawn_update_stage(&self, offer: updater::UpdateOffer) {
+        let proxy = self.proxy.clone();
+        let Some(dir) = updater::installed_dir() else {
+            let _ = proxy.send_event(Wake::UpdateStaged(Err(
+                "Bu kopya kurulu sürüm değil; yeni sürümü GitHub'dan indir".into(),
+            )));
+            return;
+        };
+        let pid = std::process::id();
+        let spawned = std::thread::Builder::new()
+            .name("miny-update-stage".into())
+            .spawn(move || {
+                let _ = proxy.send_event(Wake::UpdateStaged(updater::stage_update(&offer, &dir, pid)));
+            });
+        if spawned.is_err() {
+            let _ = self.proxy.send_event(Wake::UpdateStaged(Err(
+                "Güncelleme iş parçacığı başlatılamadı".into(),
+            )));
+        }
+    }
     fn spawn_folder_picker(&self, initial_dir: Option<PathBuf>) {
         if self
             .folder_dialog_in_flight
@@ -631,6 +676,12 @@ impl App {
         }
         if let Some(initial_dir) = effects.open_folder_dialog {
             self.spawn_folder_picker(initial_dir);
+        }
+        if let Some(offer) = effects.start_update {
+            self.spawn_update_stage(offer);
+        }
+        if let Some(url) = effects.open_url {
+            updater::open_release_page(&url);
         }
         if let Some(text) = effects.copy_text {
             self.clipboard.write_text(&text);
@@ -1339,6 +1390,11 @@ impl ApplicationHandler<Wake> for App {
         {
             self.trigger_claude_probe();
         }
+        let _ = self.dispatch(
+            AppEvent::SetUpdateInstallable(updater::installed_dir().is_some()),
+            el,
+        );
+        self.spawn_update_check();
         self.request_redraw(DamageKind::Chrome);
     }
 
@@ -1387,6 +1443,14 @@ impl ApplicationHandler<Wake> for App {
             },
             Wake::FolderPicked(outcome) => {
                 let _ = self.dispatch(AppEvent::FolderPicked(outcome), el);
+            }
+            Wake::UpdateCheck(result) => {
+                if let Ok(Some(offer)) = result {
+                    let _ = self.dispatch(AppEvent::UpdateAvailable(offer), el);
+                }
+            }
+            Wake::UpdateStaged(result) => {
+                let _ = self.dispatch(AppEvent::UpdateStaged(result), el);
             }
         }
     }
@@ -1442,6 +1506,19 @@ impl ApplicationHandler<Wake> for App {
                 self.dirty = true;
             }
         }
+        let caret_blinking = window_visible
+            && matches!(self.model.ui.content, ade_ui::MainContent::Ministur(_))
+            && !self.model.is_animating();
+        if caret_blinking {
+            let on = ade_ui::primitives::caret_blink_on();
+            if on != self.last_caret_on {
+                self.last_caret_on = on;
+                if let Some(layout) = self.chrome_layout.as_ref() {
+                    self.motion_damage.push_dirty_rect(layout.input_box);
+                    self.dirty = true;
+                }
+            }
+        }
         let sampling_visible =
             should_sample_sessions(window_visible, self.model.has_live_processes());
         let sample_interval = self.model.preferred_sample_interval(now);
@@ -1479,6 +1556,10 @@ impl ApplicationHandler<Wake> for App {
             }
             Some(due)
         };
+        if caret_blinking {
+            let caret_due = now + ade_ui::primitives::caret_blink_next_change();
+            next_background_due = Some(next_background_due.map_or(caret_due, |d| d.min(caret_due)));
+        }
         if window_visible && self.model.is_animating() {
             let anim_due = now + Duration::from_millis(ANIMATION_FRAME_INTERVAL_MS);
             next_background_due = Some(next_background_due.map_or(anim_due, |d| d.min(anim_due)));
@@ -1542,6 +1623,10 @@ impl ApplicationHandler<Wake> for App {
                 if should_process_key_event(event.state, event.repeat) =>
             {
                 self.key_started = Some(Instant::now());
+                // A key press must never wait behind the slow streaming frame cadence.
+                self.stream_mode_until = Instant::now();
+                ade_ui::primitives::caret_blink_reset();
+                self.last_caret_on = true;
                 let effects = self.dispatch(
                     AppEvent::KeyPress {
                         key: map_winit_key(&event.logical_key),
@@ -1960,6 +2045,7 @@ fn main() {
         last_wake: Instant::now(),
         wake_burst: 0,
         stream_mode_until: Instant::now(),
+        last_caret_on: true,
         last_ram_sample: Instant::now(),
         last_usage_poll: Instant::now(),
         frame_count: 0,
@@ -2261,6 +2347,7 @@ fn run_headless_tab_switch_benchmark(label: &str) -> Result<(), String> {
             scroll_speed_label: "1×".into(),
             can_decrease_scroll_speed: true,
             can_increase_scroll_speed: true,
+            tools_installed: [true; 3],
         });
         model.sync_motion_layout(&layout);
         let mut modal_ms = Vec::new();

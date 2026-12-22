@@ -1,6 +1,6 @@
 [package]
 name = "ade-app"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 
 [dependencies]
@@ -8,6 +8,7 @@ ade-core = { path = "../ade-core" }
 ade-sessions = { path = "../ade-sessions" }
 ade-state = { path = "../ade-state" }
 ade-term = { path = "../ade-term" }
+ade-transcript = { path = "../ade-transcript" }
 ade-ui = { path = "../ade-ui" }
 ade-usage = { path = "../ade-usage" }
 softbuffer = "0.4.8"

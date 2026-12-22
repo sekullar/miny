@@ -546,6 +546,8 @@ pub struct SettingsPanelData {
     pub scroll_speed_label: String,
     pub can_decrease_scroll_speed: bool,
     pub can_increase_scroll_speed: bool,
+    /// Whether the Claude / Codex / agy CLIs were found (drives the `Kur` / `Giriş` buttons).
+    pub tools_installed: [bool; 3],
 }
 
 /// Complete live UI state needed to render the Miny main window and compute hit regions.

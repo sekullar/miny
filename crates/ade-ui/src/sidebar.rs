@@ -180,6 +180,21 @@ pub fn draw_sidebar_live(
         TextAlign::Left,
         None,
     );
+    // Quiet version tag at the right edge of the logo row (workspace version of this build).
+    draw_text_centered(
+        dl,
+        painter,
+        concat!("v", env!("CARGO_PKG_VERSION")),
+        x + w - 2.0,
+        y,
+        28.0,
+        FONT_SMALL,
+        FontFamily::Ui,
+        Weight::Regular,
+        c.text_soluk,
+        TextAlign::Right,
+        None,
+    );
     y += 28.0 + SIDEBAR_GAP;
 
     // 2. Features section

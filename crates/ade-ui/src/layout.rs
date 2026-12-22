@@ -373,9 +373,17 @@ pub fn terminal_grid_capacity(content_rect: Rect) -> (usize, usize) {
 /// and painter-free hit-testing (`hit_regions`).
 pub(crate) trait TextMeasure {
     fn text_width(&mut self, text: &str, size: f32, font: FontFamily, weight: Weight) -> f32;
+
+    /// Identifies the measuring strategy so memoised layout results are never mixed between an
+    /// exact painter and the approximate estimator.
+    fn cache_id(&self) -> u8;
 }
 
 impl TextMeasure for CpuPainter {
+    fn cache_id(&self) -> u8 {
+        1
+    }
+
     fn text_width(&mut self, text: &str, size: f32, font: FontFamily, weight: Weight) -> f32 {
         self.measure_text(text, size, font, weight).width
     }
@@ -387,6 +395,10 @@ impl TextMeasure for CpuPainter {
 pub(crate) struct ApproxMeasure;
 
 impl TextMeasure for ApproxMeasure {
+    fn cache_id(&self) -> u8 {
+        2
+    }
+
     fn text_width(&mut self, text: &str, size: f32, font: FontFamily, weight: Weight) -> f32 {
         if matches!(font, FontFamily::Mono) {
             return (text.chars().count() as f32) * size * 0.6;

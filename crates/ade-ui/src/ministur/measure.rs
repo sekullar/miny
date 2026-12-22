@@ -102,7 +102,138 @@ pub(super) fn measure_tool_row_height<M: TextMeasure>(
     }
 }
 
+/// Wrap composer text while keeping every space the user typed (including trailing ones), so the
+/// caret advances on Space and double spaces stay visible. Trailing spaces may hang past the edge.
+pub(super) fn wrap_composer_lines<M: TextMeasure>(
+    measurer: &mut M,
+    text: &str,
+    max_width: f32,
+    size: f32,
+    font: FontFamily,
+    weight: Weight,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for para in text.split('\n') {
+        let mut current = String::new();
+        for token in para.split_inclusive(' ') {
+            let core = token.trim_end_matches(' ');
+            let fits = |m: &mut M, s: &str| m.text_width(s.trim_end_matches(' '), size, font, weight) <= max_width;
+            let candidate = format!("{current}{token}");
+            if fits(measurer, &candidate) {
+                current = candidate;
+                continue;
+            }
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+            if fits(measurer, token) {
+                current = token.to_owned();
+            } else {
+                // Hard-wrap an unbroken token longer than the line.
+                let mut chunk = String::new();
+                for ch in core.chars() {
+                    let mut next = chunk.clone();
+                    next.push(ch);
+                    if !chunk.is_empty() && measurer.text_width(&next, size, font, weight) > max_width {
+                        out.push(std::mem::take(&mut chunk));
+                    }
+                    chunk.push(ch);
+                }
+                chunk.push_str(&token[core.len()..]);
+                current = chunk;
+            }
+        }
+        out.push(current);
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+thread_local! {
+    /// Block height memo: layout is re-run on every frame and keystroke, but a block's height only
+    /// depends on its text, the column width and which measurer is used.
+    static HEIGHT_CACHE: std::cell::RefCell<std::collections::HashMap<u64, f32>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+const HEIGHT_CACHE_MAX: usize = 4096;
+
+/// Hash exactly the fields of `block` that influence its measured height.
+fn height_key(measurer_id: u8, col_w: f32, block: &MinisturBlock) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    measurer_id.hash(&mut h);
+    col_w.to_bits().hash(&mut h);
+    std::mem::discriminant(block).hash(&mut h);
+    match block {
+        MinisturBlock::UserBubble(text) => text.hash(&mut h),
+        MinisturBlock::ToolGroup(rows) => {
+            for row in rows {
+                row.detail.hash(&mut h);
+                row.expanded.hash(&mut h);
+            }
+        }
+        MinisturBlock::Paragraph(spans) => {
+            for s in spans {
+                s.text.hash(&mut h);
+                std::mem::discriminant(&s.kind).hash(&mut h);
+            }
+        }
+        MinisturBlock::CodeBlock { language, lines } => {
+            language.as_deref().is_some_and(|l| !l.is_empty()).hash(&mut h);
+            for l in lines.iter().take(40) {
+                l.hash(&mut h);
+            }
+        }
+        MinisturBlock::EditWithDiff {
+            lines, more_label, ..
+        } => {
+            lines.len().hash(&mut h);
+            more_label.is_empty().hash(&mut h);
+        }
+        MinisturBlock::ApprovalCard { description, .. } => description.hash(&mut h),
+        MinisturBlock::Thinking(_)
+        | MinisturBlock::DelegationSent { .. }
+        | MinisturBlock::DelegationReturned { .. }
+        | MinisturBlock::DelegationError { .. } => {}
+    }
+    h.finish()
+}
+
 pub(super) fn measure_block_height<M: TextMeasure>(
+    measurer: &mut M,
+    col_w: f32,
+    block: &MinisturBlock,
+) -> f32 {
+    // Cheap blocks are not worth hashing.
+    if matches!(
+        block,
+        MinisturBlock::Thinking(_)
+            | MinisturBlock::DelegationSent { .. }
+            | MinisturBlock::DelegationReturned { .. }
+            | MinisturBlock::DelegationError { .. }
+            | MinisturBlock::EditWithDiff { .. }
+    ) {
+        return measure_block_height_uncached(measurer, col_w, block);
+    }
+    let key = height_key(measurer.cache_id(), col_w, block);
+    if let Some(h) = HEIGHT_CACHE.with(|c| c.borrow().get(&key).copied()) {
+        return h;
+    }
+    let h = measure_block_height_uncached(measurer, col_w, block);
+    HEIGHT_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= HEIGHT_CACHE_MAX {
+            c.clear();
+        }
+        c.insert(key, h);
+    });
+    h
+}
+
+fn measure_block_height_uncached<M: TextMeasure>(
     measurer: &mut M,
     col_w: f32,
     block: &MinisturBlock,
@@ -407,5 +538,39 @@ fn push_hard_wrapped<M: TextMeasure>(
             width: w,
         });
         *line_w += w;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::ApproxMeasure;
+
+    #[test]
+    fn composer_wrap_keeps_trailing_and_double_spaces() {
+        let mut m = ApproxMeasure;
+        let lines = wrap_composer_lines(&mut m, "merhaba  dunya ", 600.0, 15.0, FontFamily::Ui, Weight::Regular);
+        assert_eq!(lines, vec!["merhaba  dunya ".to_owned()]);
+        let lines = wrap_composer_lines(&mut m, "a \n\nb", 600.0, 15.0, FontFamily::Ui, Weight::Regular);
+        assert_eq!(lines, vec!["a ".to_owned(), String::new(), "b".to_owned()]);
+    }
+
+    #[test]
+    fn composer_wrap_breaks_long_text_without_losing_characters() {
+        let mut m = ApproxMeasure;
+        let text = "kelime ".repeat(40);
+        let lines = wrap_composer_lines(&mut m, &text, 120.0, 15.0, FontFamily::Ui, Weight::Regular);
+        assert!(lines.len() > 1);
+        assert_eq!(lines.concat(), text);
+    }
+
+    #[test]
+    fn block_height_cache_matches_uncached() {
+        let mut m = ApproxMeasure;
+        let block = MinisturBlock::UserBubble("uzun ".repeat(60));
+        let a = measure_block_height(&mut m, 700.0, &block);
+        let b = measure_block_height(&mut m, 700.0, &block);
+        assert_eq!(a, b);
+        assert_eq!(a, measure_block_height_uncached(&mut m, 700.0, &block));
     }
 }
