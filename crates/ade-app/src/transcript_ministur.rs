@@ -1,7 +1,7 @@
 //! Converts session transcript items ([`ade_transcript::Item`]) into Ministür blocks.
 //!
-//! Content exists only in memory for rendering. Thinking text is never kept (only a quiet marker
-//! is possible); tool outputs are shown as short previews.
+//! Content exists only in memory for rendering. Reasoning text is shown as a collapsed row (and
+//! only when Claude did not redact it); tool outputs are shown as short previews.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -41,18 +41,63 @@ pub fn blocks_from_items(items: &VecDeque<Item>, expanded: &HashSet<usize>) -> V
         }
     }
 
+    // Only the newest TodoWrite is shown (every call carries the whole list).
+    let last_todo_seq = items.iter().rev().find_map(|i| match &i.kind {
+        ItemKind::ToolUse { name, info, .. } if name == "TodoWrite" && !info.todos.is_empty() => {
+            Some(i.seq)
+        }
+        _ => None,
+    });
     let mut blocks: Vec<MinisturBlock> = Vec::new();
+    // Output tokens per assistant message of the current turn (flushed as a quiet footer).
+    let mut turn_tokens: HashMap<&str, u64> = HashMap::new();
     for item in items {
         match &item.kind {
-            ItemKind::User(text) => blocks.push(MinisturBlock::UserBubble(text.clone())),
+            ItemKind::User(text) => {
+                flush_turn_footer(&mut blocks, &mut turn_tokens);
+                blocks.push(MinisturBlock::UserBubble(text.clone()));
+            }
             ItemKind::Assistant(text) => blocks.extend(markdown_blocks(text)),
-            ItemKind::Thinking | ItemKind::ToolResult { .. } => {}
+            ItemKind::Usage {
+                message_id,
+                output_tokens,
+            } => {
+                let e = turn_tokens.entry(message_id.as_str()).or_insert(0);
+                *e = (*e).max(*output_tokens);
+            }
+            ItemKind::ToolResult { .. } => {}
+            ItemKind::Thinking(text) => {
+                let text = text.trim();
+                if text.is_empty() {
+                    continue; // redacted: nothing to show
+                }
+                let row = MinisturToolRow {
+                    id: item.seq as usize,
+                    icon: ToolIconKind::Search,
+                    verb: "Düşündü".into(),
+                    target: short(text.lines().next().unwrap_or(""), 90),
+                    summary: String::new(),
+                    detail: Some(text.to_owned()),
+                    expanded: expanded.contains(&(item.seq as usize)),
+                };
+                if let Some(MinisturBlock::ToolGroup(rows)) = blocks.last_mut() {
+                    rows.push(row);
+                } else {
+                    blocks.push(MinisturBlock::ToolGroup(vec![row]));
+                }
+            }
             ItemKind::ToolUse {
                 tool_use_id,
                 name,
                 info,
             } => {
                 let result = results.get(tool_use_id.as_str());
+                if name == "TodoWrite" {
+                    if Some(item.seq) == last_todo_seq {
+                        blocks.push(todo_block(&info.todos));
+                    }
+                    continue;
+                }
                 if matches!(name.as_str(), "Edit" | "MultiEdit" | "Write")
                     && let Some(diff) = diff_block(info)
                 {
@@ -70,7 +115,50 @@ pub fn blocks_from_items(items: &VecDeque<Item>, expanded: &HashSet<usize>) -> V
             }
         }
     }
+    flush_turn_footer(&mut blocks, &mut turn_tokens);
     blocks
+}
+
+/// `1234` -> `1,2k`, `87` -> `87`.
+fn format_tokens(n: u64) -> String {
+    if n < 1000 {
+        n.to_string()
+    } else {
+        let s = format!("{:.1}", n as f64 / 1000.0);
+        format!("{}k", s.trim_end_matches(".0").replace('.', ","))
+    }
+}
+
+/// Quiet per-turn footer: total output tokens of the assistant's messages since the last prompt.
+fn flush_turn_footer(blocks: &mut Vec<MinisturBlock>, turn_tokens: &mut HashMap<&str, u64>) {
+    let total: u64 = turn_tokens.values().sum();
+    turn_tokens.clear();
+    if total > 0 && !blocks.is_empty() {
+        blocks.push(MinisturBlock::Paragraph(vec![StyledSpan {
+            text: format!("↓ {} token", format_tokens(total)),
+            kind: SpanKind::Dim,
+        }]));
+    }
+}
+
+fn todo_block(todos: &[(String, String)]) -> MinisturBlock {
+    let done = todos.iter().filter(|(_, s)| s == "completed").count();
+    let mut spans = vec![StyledSpan {
+        text: format!("Görevler · {done}/{}", todos.len()),
+        kind: SpanKind::Dim,
+    }];
+    for (content, status) in todos {
+        let (glyph, kind) = match status.as_str() {
+            "completed" => ("✓", SpanKind::Dim),
+            "in_progress" => ("◐", SpanKind::Mint),
+            _ => ("○", SpanKind::Normal),
+        };
+        spans.push(StyledSpan {
+            text: format!("\n{glyph} {content}"),
+            kind,
+        });
+    }
+    MinisturBlock::Paragraph(spans)
 }
 
 fn tool_row(
@@ -189,12 +277,110 @@ fn diff_block(info: &ToolInfo) -> Option<MinisturBlock> {
     })
 }
 
-fn inline_spans(text: &str) -> Vec<StyledSpan> {
-    crate::ministur_parse::parse_inline_spans_pub(&text.replace("**", ""))
+/// `[label](https://x)` -> `label` (links cannot be clicked here, the label is what matters).
+fn strip_links(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find("](")
+            && !after[..close].contains('\n')
+            && let Some(end) = after[close + 2..].find(')')
+        {
+            out.push_str(&rest[..open]);
+            out.push_str(&after[..close]);
+            rest = &after[close + 2 + end + 1..];
+            continue;
+        }
+        out.push_str(&rest[..=open]);
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
-/// Light Markdown: fenced code blocks, headings, paragraphs, bullet normalisation.
+/// Inline Markdown: `code`, **bold** and links.
+fn inline_spans(text: &str) -> Vec<StyledSpan> {
+    let text = strip_links(text);
+    let mut out: Vec<StyledSpan> = Vec::new();
+    for (i, segment) in text.split("**").enumerate() {
+        if segment.is_empty() {
+            continue;
+        }
+        for mut span in crate::ministur_parse::parse_inline_spans_pub(segment) {
+            if i % 2 == 1 && span.kind == SpanKind::Normal {
+                span.kind = SpanKind::Bold;
+            }
+            out.push(span);
+        }
+    }
+    out
+}
+
+/// Plain text of a table cell (no Markdown markers).
+fn plain_cell(raw: &str) -> String {
+    strip_links(raw.trim())
+        .replace("**", "")
+        .replace('`', "")
+        .replace("\\|", "|")
+        .trim()
+        .to_owned()
+}
+
+/// Split `| a | b |` into cells (outer pipes optional, `\|` stays inside a cell).
+fn table_cells(line: &str) -> Vec<String> {
+    let t = line.trim();
+    let t = t.strip_prefix('|').unwrap_or(t);
+    let t = t.strip_suffix('|').filter(|_| !t.ends_with("\\|")).unwrap_or(t);
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut prev_backslash = false;
+    for ch in t.chars() {
+        if ch == '|' && !prev_backslash {
+            cells.push(plain_cell(&cur));
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+        prev_backslash = ch == '\\';
+    }
+    cells.push(plain_cell(&cur));
+    cells
+}
+
+/// `|---|:---:|` style separator row.
+fn is_table_separator(line: &str) -> bool {
+    let t = line.trim();
+    if !t.contains('-') || !t.contains('|') {
+        return false;
+    }
+    let cells = table_cells(t);
+    !cells.is_empty()
+        && cells.iter().all(|c| {
+            let c = c.trim();
+            !c.is_empty()
+                && c.chars().all(|ch| matches!(ch, '-' | ':'))
+                && c.contains('-')
+        })
+}
+
+fn is_table_row(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with('|') || (t.contains('|') && t.matches('|').count() >= 2)
+}
+
+fn is_horizontal_rule(line: &str) -> bool {
+    let t = line.trim();
+    t.len() >= 3
+        && ['-', '*', '_']
+            .iter()
+            .any(|&c| t.chars().all(|x| x == c || x == ' ') && t.chars().filter(|&x| x == c).count() >= 3)
+}
+
+/// Markdown for chat: fenced code, tables, headings, quotes, nested / task / numbered lists,
+/// **bold**, `code` and links.
 pub fn markdown_blocks(text: &str) -> Vec<MinisturBlock> {
+    let lines: Vec<&str> = text.lines().collect();
     let mut blocks = Vec::new();
     let mut pending: Vec<String> = Vec::new();
     let mut code: Option<(Option<String>, Vec<String>)> = None;
@@ -210,18 +396,21 @@ pub fn markdown_blocks(text: &str) -> Vec<MinisturBlock> {
         }
     }
 
-    for raw in text.lines() {
+    let mut i = 0;
+    while i < lines.len() {
+        let raw = lines[i];
         let line = raw.trim_end();
-        if let Some((lang, lines)) = code.as_mut() {
+        i += 1;
+        if let Some((lang, code_lines)) = code.as_mut() {
             if line.trim_start().starts_with("```") {
-                let (lang, lines) = (lang.take(), std::mem::take(lines));
+                let (lang, code_lines) = (lang.take(), std::mem::take(code_lines));
                 blocks.push(MinisturBlock::CodeBlock {
                     language: lang,
-                    lines,
+                    lines: code_lines,
                 });
                 code = None;
-            } else if lines.len() < MAX_CODE_LINES {
-                lines.push(line.to_owned());
+            } else if code_lines.len() < MAX_CODE_LINES {
+                code_lines.push(line.to_owned());
             }
             continue;
         }
@@ -236,31 +425,92 @@ pub fn markdown_blocks(text: &str) -> Vec<MinisturBlock> {
             flush(&mut blocks, &mut pending);
             continue;
         }
+        // Table: a row followed by a `|---|---|` separator.
+        if is_table_row(trimmed) && i < lines.len() && is_table_separator(lines[i]) {
+            flush(&mut blocks, &mut pending);
+            let header = table_cells(trimmed);
+            i += 1; // separator
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            while i < lines.len() && is_table_row(lines[i]) && !lines[i].trim().is_empty() {
+                rows.push(table_cells(lines[i]));
+                i += 1;
+                if rows.len() >= 60 {
+                    break;
+                }
+            }
+            blocks.push(MinisturBlock::Table { header, rows });
+            continue;
+        }
+        if is_horizontal_rule(trimmed) {
+            flush(&mut blocks, &mut pending);
+            continue;
+        }
         if trimmed.starts_with('#') {
             let level = trimmed.chars().take_while(|&c| c == '#').count();
             if (1..=6).contains(&level) && trimmed[level..].starts_with(' ') {
                 flush(&mut blocks, &mut pending);
                 blocks.push(MinisturBlock::Paragraph(vec![StyledSpan {
-                    text: trimmed[level..].trim().replace("**", ""),
+                    text: strip_links(trimmed[level..].trim()).replace("**", ""),
                     kind: SpanKind::Heading,
                 }]));
                 continue;
             }
         }
+        if trimmed.starts_with('>') {
+            flush(&mut blocks, &mut pending);
+            let mut quoted: Vec<String> = Vec::new();
+            let mut j = i - 1;
+            while j < lines.len() && lines[j].trim_start().starts_with('>') {
+                quoted.push(lines[j].trim_start().trim_start_matches('>').trim().to_owned());
+                j += 1;
+            }
+            i = j;
+            let mut spans: Vec<StyledSpan> = Vec::new();
+            for (n, q) in quoted.iter().enumerate() {
+                let prefix = if n == 0 { "▎ " } else { "\n▎ " };
+                spans.push(StyledSpan {
+                    text: prefix.to_owned(),
+                    kind: SpanKind::Mint,
+                });
+                for mut sp in inline_spans(q) {
+                    if sp.kind == SpanKind::Normal {
+                        sp.kind = SpanKind::Muted;
+                    }
+                    spans.push(sp);
+                }
+            }
+            blocks.push(MinisturBlock::Paragraph(spans));
+            continue;
+        }
+        // Lists: keep the nesting indentation, normalise markers, show task boxes.
+        let indent = line.len() - trimmed.len();
+        let pad = " ".repeat((indent / 2).min(4) * 2);
         let normalised = if let Some(item) = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("+ "))
         {
-            format!("• {item}")
+            let (marker, item) = if let Some(r) = item.strip_prefix("[ ] ") {
+                ("☐", r)
+            } else if let Some(r) = item.strip_prefix("[x] ").or_else(|| item.strip_prefix("[X] ")) {
+                ("☑", r)
+            } else if indent >= 2 {
+                ("◦", item)
+            } else {
+                ("•", item)
+            };
+            format!("{pad}{marker} {item}")
+        } else if trimmed.chars().next().is_some_and(|c| c.is_ascii_digit()) && indent > 0 {
+            format!("{pad}{trimmed}")
         } else {
             line.to_owned()
         };
         pending.push(normalised);
     }
-    if let Some((lang, lines)) = code.take() {
+    if let Some((lang, code_lines)) = code.take() {
         blocks.push(MinisturBlock::CodeBlock {
             language: lang,
-            lines,
+            lines: code_lines,
         });
     }
     flush(&mut blocks, &mut pending);
@@ -347,6 +597,132 @@ mod tests {
         let blocks = blocks_from_items(tail.items(), &HashSet::new());
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let (w, h) = (1280.0_f32, 720.0_f32);
+        let mut state = ade_ui::sample::ui_state_code();
+        state.view_mode = ade_ui::sample::ViewMode::Ministur;
+        let mut d = ade_ui::sample::ministur_main();
+        d.session_meta = None;
+        d.notices.clear();
+        d.blocks = blocks;
+        state.content = ade_ui::MainContent::Ministur(d);
+        let theme = ade_ui::Theme::for_color_theme(ade_ui::ColorTheme::Nane);
+        let mut painter = ade_core::CpuPainter::new(w as u32, h as u32, 1.0, &root);
+        painter.warm_up();
+        let mut dl = ade_core::DisplayList::default();
+        let _ = ade_ui::render_main_with_terminal(&mut dl, &mut painter, &theme, &state, w, h, 1.0, |_, _, _| {});
+        painter.render(&dl, &ade_core::Damage::full(w, h));
+        painter.save_png(std::path::Path::new(&out)).expect("png");
+    }
+
+    #[test]
+    fn token_counts_are_compact_and_turkish_formatted() {
+        assert_eq!(format_tokens(87), "87");
+        assert_eq!(format_tokens(1234), "1,2k");
+        assert_eq!(format_tokens(53_000), "53k");
+    }
+
+    #[test]
+    fn thinking_todo_and_turn_footer_blocks() {
+        let it = items(&[
+            r#"{"type":"user","message":{"content":"yap"}}"#,
+            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"thinking","thinking":"Once dosyayi okumaliyim"},{"type":"tool_use","id":"t1","name":"TodoWrite","input":{"todos":[{"content":"Oku","status":"completed"},{"content":"Yaz","status":"in_progress"}]}}],"usage":{"output_tokens":1500}}}"#,
+            r#"{"type":"assistant","message":{"id":"m2","content":[{"type":"text","text":"Bitti."}],"usage":{"output_tokens":700}}}"#,
+            r#"{"type":"user","message":{"content":"tesekkurler"}}"#,
+        ]);
+        let blocks = blocks_from_items(&it, &HashSet::new());
+        // thinking row with expandable detail
+        let row = blocks
+            .iter()
+            .find_map(|b| match b {
+                MinisturBlock::ToolGroup(r) if r[0].verb == "Düşündü" => Some(&r[0]),
+                _ => None,
+            })
+            .expect("thinking row");
+        assert_eq!(row.detail.as_deref(), Some("Once dosyayi okumaliyim"));
+        // todo list shows progress
+        assert!(blocks.iter().any(|b| matches!(b, MinisturBlock::Paragraph(sp) if sp[0].text == "Görevler · 1/2")));
+        // footer: both messages summed, placed before the next user bubble
+        let idx = blocks
+            .iter()
+            .position(|b| matches!(b, MinisturBlock::Paragraph(sp) if sp[0].text == "↓ 2,2k token"))
+            .expect("token footer");
+        assert!(matches!(blocks[idx + 1], MinisturBlock::UserBubble(_)));
+    }
+
+    #[test]
+    fn markdown_tables_bold_quotes_links_and_nested_lists() {
+        let md = "Seçenekler:\n\n| | A: Sıcak Yuva | B: Gece Modu |\n|---|---|---|\n| His | Samimi, huzurlu | Premium **teknolojik** |\n| Ana renk | Terakota `#C8553D` | Derin lacivert |\n\n> Not: [dokümantasyon](https://example.com) bak\n\n- ana madde\n  - alt madde\n- [ ] yapılacak\n- [x] yapıldı\n\n---\nSon **kalın** söz.";
+        let blocks = markdown_blocks(md);
+        let table = blocks
+            .iter()
+            .find_map(|b| match b {
+                MinisturBlock::Table { header, rows } => Some((header, rows)),
+                _ => None,
+            })
+            .expect("table block");
+        assert_eq!(table.0, &vec!["".to_owned(), "A: Sıcak Yuva".to_owned(), "B: Gece Modu".to_owned()]);
+        assert_eq!(table.1.len(), 2);
+        assert_eq!(table.1[0][2], "Premium teknolojik");
+        assert_eq!(table.1[1][1], "Terakota #C8553D", "inline code markers are stripped in cells");
+        // no raw pipe text may leak into any paragraph
+        let leaked = blocks.iter().any(|b| match b {
+            MinisturBlock::Paragraph(sp) => sp.iter().any(|s| s.text.contains("|---") || s.text.contains("| His")),
+            _ => false,
+        });
+        assert!(!leaked, "table source must not be shown as text");
+        // quote keeps its label text, drops the link target
+        let quote = blocks
+            .iter()
+            .find_map(|b| match b {
+                MinisturBlock::Paragraph(sp) if sp[0].text.starts_with('▎') => {
+                    Some(sp.iter().map(|s| s.text.clone()).collect::<String>())
+                }
+                _ => None,
+            })
+            .expect("quote");
+        assert!(quote.contains("dokümantasyon bak") && !quote.contains("example.com"), "{quote}");
+        // lists keep nesting and task boxes
+        let list = blocks
+            .iter()
+            .find_map(|b| match b {
+                MinisturBlock::Paragraph(sp) if sp.iter().any(|s| s.text.contains("ana madde")) => {
+                    Some(sp.iter().map(|s| s.text.clone()).collect::<String>())
+                }
+                _ => None,
+            })
+            .expect("list");
+        assert!(list.contains("• ana madde") && list.contains("  ◦ alt madde"), "{list}");
+        assert!(list.contains("☐ yapılacak") && list.contains("☑ yapıldı"), "{list}");
+        // bold becomes a bold span
+        let last = blocks.last().unwrap();
+        match last {
+            MinisturBlock::Paragraph(sp) => assert!(sp.iter().any(|s| s.kind == SpanKind::Bold && s.text == "kalın")),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pipes_in_prose_without_a_separator_row_stay_text() {
+        let blocks = markdown_blocks("a | b | c\nsonra devam");
+        assert!(blocks.iter().all(|b| !matches!(b, MinisturBlock::Table { .. })));
+    }
+
+    /// Manual preview: `MINY_PREVIEW_MD=<file.md> MINY_PREVIEW_OUT=<png> cargo test -p ade-app
+    /// markdown_preview -- --ignored` renders one Markdown message as a Ministür stream.
+    #[test]
+    #[ignore]
+    fn markdown_preview() {
+        let (Some(md), Some(out)) = (
+            std::env::var_os("MINY_PREVIEW_MD"),
+            std::env::var_os("MINY_PREVIEW_OUT"),
+        ) else {
+            return;
+        };
+        let text = std::fs::read_to_string(md).unwrap();
+        let mut blocks = vec![MinisturBlock::UserBubble("Tasarım yönü için seçenekler sun".into())];
+        blocks.extend(markdown_blocks(&text));
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let h_env = std::env::var("MINY_PREVIEW_H").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(720.0);
+        let (w, h) = (1280.0_f32, h_env);
         let mut state = ade_ui::sample::ui_state_code();
         state.view_mode = ade_ui::sample::ViewMode::Ministur;
         let mut d = ade_ui::sample::ministur_main();

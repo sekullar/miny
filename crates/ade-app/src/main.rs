@@ -4,6 +4,7 @@ mod folder_path;
 mod folder_picker;
 mod ministur_parse;
 mod model;
+mod claude_screen;
 mod sound;
 mod transcript_ministur;
 mod updater;

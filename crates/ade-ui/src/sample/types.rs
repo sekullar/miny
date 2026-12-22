@@ -260,6 +260,8 @@ pub struct StyledSpan {
 pub enum SpanKind {
     Normal,
     Heading,
+    /// Markdown `**bold**` emphasis.
+    Bold,
     Muted,
     Dim,
     Mint,
@@ -302,6 +304,11 @@ pub struct CodeTerminalData {
 #[derive(Debug, Clone)]
 pub enum MinisturBlock {
     UserBubble(String),
+    /// Markdown table: header cells and body rows (plain text cells).
+    Table {
+        header: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
     Thinking(String),
     ToolGroup(Vec<MinisturToolRow>),
     Paragraph(Vec<StyledSpan>),
@@ -422,7 +429,7 @@ pub fn span_color(theme: &Theme, kind: SpanKind) -> ade_core::Rgba {
     let c = &theme.colors;
     match kind {
         SpanKind::Normal => c.text_govde,
-        SpanKind::Heading | SpanKind::InlineCode => c.text_baslik,
+        SpanKind::Heading | SpanKind::Bold | SpanKind::InlineCode => c.text_baslik,
         SpanKind::Muted => c.text_soluk,
         SpanKind::Dim => c.text_en_soluk,
         SpanKind::Mint => c.accent_nane,

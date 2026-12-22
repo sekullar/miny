@@ -31,6 +31,7 @@ pub const MAX_LINE_BYTES: usize = 512 * 1024;
 pub const MAX_TEXT_CHARS: usize = 12_000;
 pub const MAX_PREVIEW_CHARS: usize = 600;
 pub const MAX_DIFF_CHARS: usize = 4_000;
+pub const MAX_THINKING_CHARS: usize = 4_000;
 const MAX_SESSION_FILE_BYTES: u64 = 256 * 1024;
 
 /// Identity of a Claude session. Held in memory only; never persisted or logged.
@@ -170,13 +171,21 @@ pub struct ToolInfo {
     pub new_text: Option<String>,
     /// Optional human description (Bash description, sub-agent task).
     pub description: Option<String>,
+    /// `TodoWrite`: `(content, status)` pairs, `status` is `pending` / `in_progress` / `completed`.
+    pub todos: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ItemKind {
     User(String),
     Assistant(String),
-    Thinking,
+    /// Reasoning text Claude wrote (empty when it was redacted). Kept in memory only, bounded.
+    Thinking(String),
+    /// Output tokens reported for one assistant message (summed per turn by the UI).
+    Usage {
+        message_id: String,
+        output_tokens: u64,
+    },
     ToolUse {
         tool_use_id: String,
         name: String,
@@ -268,6 +277,17 @@ fn tool_info(name: &str, input: Option<&JsonValue>) -> ToolInfo {
             info.description = get("description")
                 .or_else(|| get("prompt").map(first_line))
                 .map(|d| truncate(d, 200));
+        }
+        "TodoWrite" => {
+            if let Some(todos) = input.and_then(|i| obj_get(i, "todos")).and_then(as_array) {
+                for t in todos.iter().take(40) {
+                    let content = obj_get(t, "content").and_then(as_str).unwrap_or("");
+                    let status = obj_get(t, "status").and_then(as_str).unwrap_or("pending");
+                    if !content.is_empty() {
+                        info.todos.push((truncate(content, 160), status.to_owned()));
+                    }
+                }
+            }
         }
         "WebFetch" => info.target = url_host(get("url").unwrap_or("")),
         "WebSearch" => info.target = get("query").unwrap_or("").to_owned(),
@@ -390,7 +410,8 @@ pub fn parse_claude_line(line: &str) -> Vec<ItemKind> {
                         }
                         Some("thinking") | Some("redacted_thinking") => {
                             if !thinking_pushed {
-                                out.push(ItemKind::Thinking);
+                                let text = obj_get(b, "thinking").and_then(as_str).unwrap_or("");
+                                out.push(ItemKind::Thinking(truncate(text.trim(), MAX_THINKING_CHARS)));
                                 thinking_pushed = true;
                             }
                         }
@@ -407,6 +428,20 @@ pub fn parse_claude_line(line: &str) -> Vec<ItemKind> {
                         _ => {}
                     }
                 }
+            }
+            let tokens = obj_get(message, "usage")
+                .and_then(|u| obj_get(u, "output_tokens"))
+                .and_then(|n| match n {
+                    JsonValue::Number(x) if *x >= 0.0 => Some(*x as u64),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            if tokens > 0 {
+                let id = obj_get(message, "id").and_then(as_str).unwrap_or("").to_owned();
+                out.push(ItemKind::Usage {
+                    message_id: id,
+                    output_tokens: tokens,
+                });
             }
         }
         _ => {}
@@ -526,6 +561,23 @@ impl TranscriptTail {
                 continue;
             };
             for kind in parse_claude_line(text) {
+                // Every content block of one message repeats its usage: keep a single item.
+                if let ItemKind::Usage {
+                    message_id,
+                    output_tokens,
+                } = &kind
+                    && let Some(existing) = self.items.iter_mut().rev().take(8).find_map(|i| match &mut i.kind {
+                        ItemKind::Usage {
+                            message_id: id,
+                            output_tokens: t,
+                        } if id == message_id => Some(t),
+                        _ => None,
+                    })
+                {
+                    *existing = (*existing).max(*output_tokens);
+                    changed = true;
+                    continue;
+                }
                 self.items.push_back(Item {
                     seq: self.next_seq,
                     kind,
@@ -612,7 +664,7 @@ mod tests {
         assert_eq!(u, vec![ItemKind::User("fix the cache bug".into())]);
         let a = parse_claude_line(ASSISTANT_LINE);
         assert_eq!(a.len(), 4);
-        assert_eq!(a[0], ItemKind::Thinking);
+        assert_eq!(a[0], ItemKind::Thinking("CANARY_THINKING".into()));
         assert_eq!(a[1], ItemKind::Assistant("Reading the file first.".into()));
         match &a[2] {
             ItemKind::ToolUse { name, info, .. } => {
@@ -633,10 +685,50 @@ mod tests {
     }
 
     #[test]
-    fn thinking_text_is_never_kept() {
+    fn thinking_text_is_kept_in_memory_bounded_and_redacted_is_empty() {
         let a = parse_claude_line(ASSISTANT_LINE);
-        let dump = format!("{a:?}");
-        assert!(!dump.contains("CANARY_THINKING"), "thinking content must not be stored");
+        assert!(matches!(&a[0], ItemKind::Thinking(t) if t == "CANARY_THINKING"));
+        let long = format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"thinking","thinking":"{}"}}]}}}}"#,
+            "x".repeat(MAX_THINKING_CHARS + 500)
+        );
+        match &parse_claude_line(&long)[0] {
+            ItemKind::Thinking(t) => assert_eq!(t.chars().count(), MAX_THINKING_CHARS + 1),
+            other => panic!("unexpected {other:?}"),
+        }
+        let redacted = r#"{"type":"assistant","message":{"content":[{"type":"redacted_thinking","data":"abc"}]}}"#;
+        assert_eq!(parse_claude_line(redacted), vec![ItemKind::Thinking(String::new())]);
+    }
+
+    #[test]
+    fn usage_is_reported_once_per_message_and_todos_are_parsed() {
+        let one = r#"{"type":"assistant","message":{"id":"msg_1","content":[{"type":"text","text":"a"}],"usage":{"input_tokens":5,"output_tokens":120}}}"#;
+        let two = r#"{"type":"assistant","message":{"id":"msg_1","content":[{"type":"tool_use","id":"t","name":"TodoWrite","input":{"todos":[{"content":"Fix it","status":"in_progress","activeForm":"Fixing"},{"content":"Test","status":"pending"}]}}],"usage":{"output_tokens":300}}}"#;
+        let dir = temp_dir("usage");
+        let path = dir.join("t.jsonl");
+        std::fs::write(&path, format!("{one}\n{two}\n")).unwrap();
+        let mut tail = TranscriptTail::open(path);
+        assert!(tail.refresh());
+        let usage: Vec<_> = tail
+            .items()
+            .iter()
+            .filter_map(|i| match &i.kind {
+                ItemKind::Usage { output_tokens, .. } => Some(*output_tokens),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(usage, vec![300], "merged to the largest reading");
+        let todo = tail
+            .items()
+            .iter()
+            .find_map(|i| match &i.kind {
+                ItemKind::ToolUse { info, .. } if !info.todos.is_empty() => Some(info.todos.clone()),
+                _ => None,
+            })
+            .expect("todo list");
+        assert_eq!(todo[0], ("Fix it".to_owned(), "in_progress".to_owned()));
+        assert_eq!(todo.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

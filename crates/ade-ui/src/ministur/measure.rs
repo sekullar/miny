@@ -209,6 +209,10 @@ fn height_key(measurer_id: u8, col_w: f32, block: &MinisturBlock) -> u64 {
     std::mem::discriminant(block).hash(&mut h);
     match block {
         MinisturBlock::UserBubble(text) => text.hash(&mut h),
+        MinisturBlock::Table { header, rows } => {
+            header.hash(&mut h);
+            rows.hash(&mut h);
+        }
         MinisturBlock::ToolGroup(rows) => {
             for row in rows {
                 row.detail.hash(&mut h);
@@ -240,6 +244,104 @@ fn height_key(measurer_id: u8, col_w: f32, block: &MinisturBlock) -> u64 {
         | MinisturBlock::DelegationError { .. } => {}
     }
     h.finish()
+}
+
+pub(super) const TABLE_PAD_X: f32 = 10.0;
+pub(super) const TABLE_PAD_Y: f32 = 7.0;
+pub(super) const TABLE_LINE_H: f32 = 20.0;
+pub(super) const TABLE_FONT: f32 = 14.0;
+const TABLE_MIN_COL_W: f32 = 56.0;
+
+/// Resolved geometry of a Markdown table: column widths and wrapped cell lines per row
+/// (row `0` is the header).
+pub(super) struct TableLayout {
+    pub col_w: Vec<f32>,
+    pub row_h: Vec<f32>,
+    pub cells: Vec<Vec<Vec<String>>>,
+}
+
+impl TableLayout {
+    pub fn total_h(&self) -> f32 {
+        self.row_h.iter().sum()
+    }
+}
+
+pub(super) fn table_layout<M: TextMeasure>(
+    measurer: &mut M,
+    width: f32,
+    header: &[String],
+    rows: &[Vec<String>],
+) -> TableLayout {
+    let n = rows
+        .iter()
+        .map(Vec::len)
+        .chain(std::iter::once(header.len()))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let all: Vec<&[String]> = std::iter::once(header)
+        .chain(rows.iter().map(Vec::as_slice))
+        .collect();
+    let cell = |r: usize, c: usize| all[r].get(c).map_or("", String::as_str);
+    let weight = |r: usize| if r == 0 { Weight::Bold } else { Weight::Regular };
+    let mut natural = vec![TABLE_MIN_COL_W; n];
+    for r in 0..all.len() {
+        for (c, nat) in natural.iter_mut().enumerate() {
+            let w = measurer.text_width(cell(r, c), TABLE_FONT, FontFamily::Ui, weight(r))
+                + 2.0 * TABLE_PAD_X
+                + 2.0;
+            *nat = nat.max(w);
+        }
+    }
+    let total_nat: f32 = natural.iter().sum();
+    let col_w: Vec<f32> = if total_nat <= width {
+        // Everything fits on one line: stretch evenly so the table spans the column.
+        let extra = (width - total_nat) / n as f32;
+        natural.iter().map(|w| w + extra).collect()
+    } else {
+        // Water-filling: narrow columns keep their natural width, wide ones share the rest.
+        let mut w = natural.clone();
+        let mut fixed = vec![false; n];
+        loop {
+            let used: f32 = (0..n).filter(|&i| fixed[i]).map(|i| w[i]).sum();
+            let free: Vec<usize> = (0..n).filter(|&i| !fixed[i]).collect();
+            if free.is_empty() {
+                break;
+            }
+            let share = ((width - used) / free.len() as f32).max(TABLE_MIN_COL_W);
+            if let Some(&i) = free.iter().find(|&&i| natural[i] <= share) {
+                fixed[i] = true;
+                w[i] = natural[i];
+            } else {
+                for &i in &free {
+                    w[i] = share;
+                }
+                break;
+            }
+        }
+        w
+    };
+    let mut cells = Vec::with_capacity(all.len());
+    let mut row_h = Vec::with_capacity(all.len());
+    for r in 0..all.len() {
+        let mut row_cells = Vec::with_capacity(n);
+        let mut max_lines = 1usize;
+        for (c, cw) in col_w.iter().enumerate() {
+            let lines = wrap_lines_measured(
+                measurer,
+                cell(r, c),
+                (cw - 2.0 * TABLE_PAD_X).max(24.0),
+                TABLE_FONT,
+                FontFamily::Ui,
+                weight(r),
+            );
+            max_lines = max_lines.max(lines.len());
+            row_cells.push(lines);
+        }
+        row_h.push(max_lines as f32 * TABLE_LINE_H + 2.0 * TABLE_PAD_Y);
+        cells.push(row_cells);
+    }
+    TableLayout { col_w, row_h, cells }
 }
 
 pub(super) fn measure_block_height<M: TextMeasure>(
@@ -292,6 +394,9 @@ fn measure_block_height_uncached<M: TextMeasure>(
             22.0 + (lines.len().max(1) as f32) * 23.0
         }
         MinisturBlock::Thinking(_) => 24.0,
+        MinisturBlock::Table { header, rows } => {
+            table_layout(measurer, col_w, header, rows).total_h()
+        }
         MinisturBlock::ToolGroup(rows) => {
             if rows.is_empty() {
                 0.0
@@ -400,6 +505,14 @@ pub(super) fn measure_session_strip_height<M: TextMeasure>(
 
 /// Word-wrap mixed UI + inline-code spans accurately, respecting `\n` and hard-wrapping
 /// unbroken tokens longer than `max_width`.
+/// Font weight of an inline span (`Heading` and `Bold` are bold, everything else regular).
+pub(super) fn weight_for(kind: SpanKind) -> Weight {
+    match kind {
+        SpanKind::Heading | SpanKind::Bold => Weight::Bold,
+        _ => Weight::Regular,
+    }
+}
+
 pub(super) fn layout_inline_spans<M: TextMeasure>(
     measurer: &mut M,
     spans: &[StyledSpan],
@@ -501,10 +614,10 @@ fn push_token<M: TextMeasure>(
     font: FontFamily,
     max_width: f32,
 ) {
-    let w = measurer.text_width(token, size, font, Weight::Regular);
+    let w = measurer.text_width(token, size, font, weight_for(kind));
     if *line_w > 0.0 && *line_w + w > max_width {
         let trimmed = token.trim_start();
-        let tw = measurer.text_width(trimmed, size, font, Weight::Regular);
+        let tw = measurer.text_width(trimmed, size, font, weight_for(kind));
         lines.push(Vec::new());
         *line_w = 0.0;
         if tw > max_width {
@@ -555,9 +668,9 @@ fn push_hard_wrapped<M: TextMeasure>(
     for ch in token.chars() {
         let mut cand = chunk.clone();
         cand.push(ch);
-        let cw = measurer.text_width(&cand, size, font, Weight::Regular);
+        let cw = measurer.text_width(&cand, size, font, weight_for(kind));
         if !chunk.is_empty() && *line_w + cw > max_width {
-            let prev_w = measurer.text_width(&chunk, size, font, Weight::Regular);
+            let prev_w = measurer.text_width(&chunk, size, font, weight_for(kind));
             lines.last_mut().unwrap().push(MeasuredRun {
                 text: chunk,
                 kind,
@@ -571,7 +684,7 @@ fn push_hard_wrapped<M: TextMeasure>(
         }
     }
     if !chunk.is_empty() {
-        let w = measurer.text_width(&chunk, size, font, Weight::Regular);
+        let w = measurer.text_width(&chunk, size, font, weight_for(kind));
         lines.last_mut().unwrap().push(MeasuredRun {
             text: chunk,
             kind,

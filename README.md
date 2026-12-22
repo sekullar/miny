@@ -35,6 +35,7 @@ Numbers are from one Windows 11 machine (see [`docs/OLCUMLER.md`](docs/OLCUMLER.
 - **Folder picker** (native dialog or drag and drop), **image paste** (`Ctrl+V` saves the clipboard image and hands the path to the agent), **session restore** after a restart.
 - **Themes:** Mint, Blue, Pink, Red, Black (OLED), White, with spring-based, low-cost animations that only render while something is moving.
 - **Ministür view (experimental):** a chat-style view of the active session, with optional mascots for Claude, Codex and agy that react to what the agent is doing.
+- **Ministür that feels integrated:** interactive agent screens such as `/resume` and `/model` open as the real terminal with every key forwarded, live status (working verb, elapsed time, tokens), Markdown tables, bold text, quotes and task lists, reasoning rows, the to-do list and a per-turn token footer.
 - **Quiet finish sound:** a short system notification sound when an agent finishes its work (Settings, on by default).
 - **Install and sign in from Settings:** one button per tool (Claude Code, Codex, agy) installs it via winget / npm or starts its sign-in.
 - Fonts: Figtree (UI) and JetBrains Mono (terminal).

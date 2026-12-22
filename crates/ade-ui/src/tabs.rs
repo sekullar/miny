@@ -52,6 +52,48 @@ fn tab_has_status_dot(status: SessionStatus, unread: bool) -> bool {
     ) && unread)
 }
 
+const TAB_MAX_W: f32 = 220.0;
+const TAB_MIN_W: f32 = 150.0;
+const TAB_GAP: f32 = 10.0;
+/// Room the focused tab keeps while the others shrink.
+const TAB_FOCUSED_MIN_W: f32 = 190.0;
+
+/// Share `budget` between tabs: when everything fits they keep their natural width; otherwise the
+/// focused tab keeps up to `TAB_FOCUSED_MIN_W` and the rest water-fill what is left (>= `TAB_MIN_W`).
+fn fit_tab_widths(natural: &[f32], focused: Option<usize>, budget: f32) -> Vec<f32> {
+    let n = natural.len();
+    if n == 0 || natural.iter().sum::<f32>() <= budget {
+        return natural.to_vec();
+    }
+    let mut w = natural.to_vec();
+    let mut fixed = vec![false; n];
+    if let Some(f) = focused {
+        let want = natural[f].min(TAB_FOCUSED_MIN_W);
+        if budget - want >= TAB_MIN_W * (n - 1) as f32 {
+            fixed[f] = true;
+            w[f] = want;
+        }
+    }
+    loop {
+        let used: f32 = (0..n).filter(|&i| fixed[i]).map(|i| w[i]).sum();
+        let free: Vec<usize> = (0..n).filter(|&i| !fixed[i]).collect();
+        if free.is_empty() {
+            break;
+        }
+        let share = ((budget - used) / free.len() as f32).max(TAB_MIN_W);
+        if let Some(&i) = free.iter().find(|&&i| natural[i] <= share) {
+            fixed[i] = true;
+            w[i] = natural[i];
+        } else {
+            for &i in &free {
+                w[i] = share;
+            }
+            break;
+        }
+    }
+    w
+}
+
 /// Compute exact tab, close-button, `+`, info-hint, and window-button rectangles for `state`.
 pub(crate) fn compute_tab_bar_layout<M: TextMeasure>(
     measurer: &mut M,
@@ -73,9 +115,23 @@ pub(crate) fn compute_tab_bar_layout<M: TextMeasure>(
         window_buttons.group.x - 12.0 - 32.0 - 10.0
     };
 
-    let mut rendered = Vec::with_capacity(state.open_tabs.len());
-    let mut tx = rect.x;
-
+    // Tabs behave like a browser's: every tab is capped at `TAB_MAX_W`, and when they do not all fit
+    // they shrink together (the focused tab keeps more room). If even the minimum width does not fit,
+    // a window of tabs that always contains the focused one is shown (the rest stay in the sidebar).
+    struct TabSpec {
+        idx: usize,
+        session_id: String,
+        title: String,
+        agent: AgentKind,
+        status: SessionStatus,
+        branch_count: Option<u8>,
+        focused: bool,
+        title_w: f32,
+        branch_extra: f32,
+        status_dot_extra: f32,
+        natural_w: f32,
+    }
+    let mut specs: Vec<TabSpec> = Vec::with_capacity(state.open_tabs.len());
     for (idx, session_id) in state.open_tabs.iter().enumerate() {
         let entry = state.session_by_id(session_id);
         let title = entry
@@ -117,13 +173,49 @@ pub(crate) fn compute_tab_bar_layout<M: TextMeasure>(
             + 24.0
             + 5.0
             + 2.0;
-        let max_avail = (tabs_limit_x - tx).max(0.0);
-        if max_avail < 110.0 {
-            break;
+        specs.push(TabSpec {
+            idx,
+            session_id: session_id.clone(),
+            title,
+            agent,
+            status,
+            branch_count,
+            focused,
+            title_w,
+            branch_extra,
+            status_dot_extra,
+            natural_w,
+        });
+    }
+
+    let avail = (tabs_limit_x - rect.x).max(0.0);
+    let max_fit = (((avail + TAB_GAP) / (TAB_MIN_W + TAB_GAP)).floor() as usize).max(1);
+    let focused_pos = specs.iter().position(|t| t.focused);
+    let start = if specs.len() <= max_fit {
+        0
+    } else {
+        match focused_pos {
+            Some(p) if p >= max_fit => p + 1 - max_fit,
+            _ => 0,
         }
-        let clipped = max_avail < natural_w;
-        let base_w = natural_w.min(max_avail);
-        let tab_w = if let Some(anim) = state.motion.tab_anims.get(session_id) {
+    };
+    let end = (start + max_fit).min(specs.len());
+    let visible = &specs[start..end];
+    let gaps = TAB_GAP * visible.len().saturating_sub(1) as f32;
+    let widths = fit_tab_widths(
+        &visible
+            .iter()
+            .map(|t| t.natural_w.min(TAB_MAX_W))
+            .collect::<Vec<_>>(),
+        visible.iter().position(|t| t.focused),
+        (avail - gaps).max(0.0),
+    );
+
+    let mut rendered = Vec::with_capacity(visible.len());
+    let mut tx = rect.x;
+    for (spec, base_w) in visible.iter().zip(widths) {
+        let clipped = base_w + 0.5 < spec.natural_w;
+        let tab_w = if let Some(anim) = state.motion.tab_anims.get(&spec.session_id) {
             (base_w * anim.width_factor.clamp(0.15, 1.0)).max(24.0)
         } else {
             base_w
@@ -137,20 +229,20 @@ pub(crate) fn compute_tab_bar_layout<M: TextMeasure>(
         );
 
         rendered.push(RenderedTabLayout {
-            index: idx,
+            index: spec.idx,
             rect: tab_rect,
             close_rect,
-            title,
-            agent,
-            focused,
-            status,
-            branch_count,
+            title: spec.title.clone(),
+            agent: spec.agent,
+            focused: spec.focused,
+            status: spec.status,
+            branch_count: spec.branch_count,
             clipped,
-            title_w,
-            branch_extra,
-            status_dot_extra,
+            title_w: spec.title_w,
+            branch_extra: spec.branch_extra,
+            status_dot_extra: spec.status_dot_extra,
         });
-        tx += tab_w + 10.0;
+        tx += tab_w + TAB_GAP;
     }
 
     // Reserve brief shrinking width for any closing tab ghosts so neighboring tabs glide cleanly.
@@ -1155,4 +1247,52 @@ pub(crate) fn draw_session_header_live(
         TextAlign::Left,
         Some(meta_max_w),
     );
+}
+
+#[cfg(test)]
+mod tab_fit_tests {
+    use super::*;
+
+    #[test]
+    fn long_titles_are_capped_and_tabs_shrink_together() {
+        // Everything fits: natural widths are kept.
+        assert_eq!(fit_tab_widths(&[120.0, 140.0], Some(0), 400.0), vec![120.0, 140.0]);
+        // Three long tabs in a narrow bar: nobody exceeds the budget, nobody is below the minimum.
+        let w = fit_tab_widths(&[220.0, 220.0, 220.0], Some(2), 500.0);
+        assert!((w.iter().sum::<f32>() - 500.0).abs() < 1.0, "{w:?}");
+        assert!(w.iter().all(|x| *x >= TAB_MIN_W - 0.1), "{w:?}");
+        assert!(w[2] >= TAB_FOCUSED_MIN_W - 0.1, "focused tab keeps room: {w:?}");
+        // A short tab keeps its natural width and long ones share the rest.
+        let w = fit_tab_widths(&[100.0, 220.0, 220.0], None, 400.0);
+        assert!((w[0] - 100.0).abs() < 0.1, "{w:?}");
+        assert!((w[1] - 150.0).abs() < 0.1 && (w[2] - 150.0).abs() < 0.1, "{w:?}");
+    }
+
+    #[test]
+    fn the_focused_tab_stays_visible_when_not_all_tabs_fit() {
+        let mut painter = ade_core::CpuPainter::new(64, 64, 1.0, env!("CARGO_MANIFEST_DIR").to_string() + "/../..");
+        let mut state = crate::sample::ui_state_code();
+        // 9 sessions with very long titles in a narrow tab bar.
+        let template = state.sessions[0].clone();
+        state.sessions.clear();
+        state.open_tabs.clear();
+        for i in 0..9 {
+            let mut e = template.clone();
+            e.id = format!("s{i}");
+            e.title = format!("Çok uzun bir oturum başlığı numara {i} ve devamı burada");
+            e.children.clear();
+            state.open_tabs.push(e.id.clone());
+            state.sessions.push(e);
+        }
+        state.active_session = Some("s8".into());
+        let bar = Rect::new(310.0, 14.0, 760.0, 40.0);
+        let layout = compute_tab_bar_layout(&mut painter, bar, &state);
+        assert!(layout.tabs.iter().any(|t| t.focused), "focused tab must be drawn");
+        let limit = layout.new_tab.x;
+        for t in &layout.tabs {
+            assert!(t.rect.x + t.rect.w <= limit + 0.5, "tab overflows the bar: {:?}", t.rect);
+            assert!(t.rect.w <= TAB_MAX_W + 0.5);
+        }
+        assert!(layout.tabs.last().unwrap().index == 8);
+    }
 }

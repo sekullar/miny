@@ -35,6 +35,7 @@ Rakamlar tek bir Windows 11 makinesinden (yöntem için [`docs/OLCUMLER.md`](doc
 - **Klasör seçici** (yerel pencere ya da sürükle-bırak), **görüntü yapıştırma** (`Ctrl+V` pano görüntüsünü kaydedip yolunu ajana verir), yeniden başlatınca **oturum geri yükleme**.
 - **Temalar:** Nane, Mavi, Pembe, Kırmızı, Siyah (OLED), Beyaz; yalnızca hareket varken çizen, yay tabanlı ve ucuz animasyonlar.
 - **Ministür görünümü (deneysel):** aktif oturumun sohbet tarzı görünümü; Claude, Codex ve agy için, ajanın yaptığı işe tepki veren isteğe bağlı maskotlar.
+- **Entegre hissettiren Ministür:** `/resume` ve `/model` gibi etkileşimli ajan ekranları gerçek terminal olarak açılır ve tüm tuşlar iletilir; canlı durum (çalışma fiili, geçen süre, token), Markdown tabloları, kalın yazı, alıntılar ve görev listeleri, düşünce satırları, yapılacaklar listesi ve tur başına token alt satırı.
 - **Sessiz bitiş sesi:** bir ajan işini bitirdiğinde kısa bir sistem bildirim sesi (Ayarlar, varsayılan açık).
 - **Ayarlardan kurulum ve giriş:** Claude Code, Codex ve agy için tek düğme: winget / npm ile kurar ya da girişi başlatır.
 - Yazı tipleri: Figtree (arayüz) ve JetBrains Mono (terminal).

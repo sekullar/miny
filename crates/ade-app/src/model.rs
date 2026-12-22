@@ -34,7 +34,9 @@ use ade_ui::{
     UiState, WelcomeSession, WindowLayout, compute_mascot_hit_rect, compute_scrollbar_geometry,
     format_ram_bytes,
     ministur::{compute_ministur_scroll_metrics_approx, ministur_mascot_stage_rect},
-    sample::{McpPanelData, McpServerOption, McpServerStatus, MinisturBlock, ViewMode},
+    sample::{
+        McpPanelData, McpServerOption, McpServerStatus, MinisturBlock, SpanKind, StyledSpan, ViewMode,
+    },
     scrollbar_offset_from_pointer,
     sidebar::active_sidebar_row_y,
     tabs::active_tab_rect,
@@ -411,6 +413,23 @@ struct TranscriptSlot {
     cached_expanded: Vec<usize>,
     cache_valid: bool,
 }
+/// Turkish chip text for Claude's permission-mode footer ("auto mode on" -> "Otomatik mod").
+fn mode_chip_label(mode: &str) -> String {
+    let low = mode.to_lowercase();
+    let name = if low.contains("accept edits") {
+        "Düzenlemeler otomatik onay".to_owned()
+    } else if low.contains("plan") {
+        "Plan modu".to_owned()
+    } else if low.contains("bypass") {
+        "İzinler atlanıyor".to_owned()
+    } else if low.contains("auto") {
+        "Otomatik mod".to_owned()
+    } else {
+        mode.to_owned()
+    };
+    format!("{name} · Shift+Tab")
+}
+
 /// Which of Claude / Codex / agy can be found on this machine (same lookup the launcher uses).
 pub fn tool_installed_flags() -> [bool; 3] {
     [ProcessAgent::Claude, ProcessAgent::Codex, ProcessAgent::Agy].map(|agent| {
@@ -747,6 +766,9 @@ pub struct AppModel {
     sound_request: bool,
     last_sound_at: Option<Instant>,
     claude_busy: bool,
+    /// An interactive agent UI (`/resume`, `/model`, ...) is open: Ministür shows the terminal
+    /// itself and forwards every key so arrows / Enter / Esc work exactly like in Code.
+    tui_overlay: bool,
     /// Per-session staged Ministür / paste+CR submissions (bracketed paste -> delay -> separate `\r`).
     pending_submits: HashMap<SessionId, PendingSubmit>,
     /// Timestamp of the last bracketed paste per session (prevents immediate Code-view Enter merging).
@@ -863,6 +885,7 @@ impl AppModel {
             sound_request: false,
             last_sound_at: None,
             claude_busy: false,
+            tui_overlay: false,
             pending_submits: HashMap::new(),
             last_paste_at: HashMap::new(),
             submit_cr_delay: MINISTUR_SUBMIT_CR_DELAY,
@@ -973,7 +996,7 @@ impl AppModel {
                     return Effects::damage(DamageKind::None);
                 }
 
-                let ministur_active = self.settings.view_mode == PersistedViewMode::Ministur
+                let ministur_active = self.ministur_view_active()
                     && !self.ui.picker.open
                     && self.ui.confirm.is_none()
                     && self.ui.settings_panel.is_none()
@@ -1023,8 +1046,7 @@ impl AppModel {
                     }
                 };
                 let dims_label = format!("{}×{}", img.width, img.height);
-                let in_ministur = self.settings.view_mode == PersistedViewMode::Ministur
-                    && agent != ProcessAgent::Shell;
+                let in_ministur = self.ministur_view_active() && agent != ProcessAgent::Shell;
                 if in_ministur {
                     let label = saved_path
                         .file_name()
@@ -1117,6 +1139,29 @@ impl AppModel {
         if changed {
             self.mark_state_dirty();
         }
+        changed
+    }
+
+    /// Ministür chat view is in charge (not Code, and no agent TUI overlay is open).
+    fn ministur_view_active(&self) -> bool {
+        self.settings.view_mode == PersistedViewMode::Ministur && !self.tui_overlay
+    }
+
+    /// Detect an open agent overlay on the active session; returns whether the flag changed.
+    fn refresh_tui_overlay(&mut self) -> bool {
+        let want = self.settings.view_mode == PersistedViewMode::Ministur
+            && self
+                .active_session
+                .and_then(|id| self.manager.session(id))
+                .filter(|s| {
+                    s.info.state == SessionState::Running && s.info.agent != ProcessAgent::Shell
+                })
+                .is_some_and(|s| {
+                    crate::claude_screen::analyze(&crate::ministur_parse::read_terminal_grid_text(s))
+                        .overlay
+                });
+        let changed = want != self.tui_overlay;
+        self.tui_overlay = want;
         changed
     }
 
@@ -2934,6 +2979,7 @@ impl AppModel {
         if self.settings.view_mode != PersistedViewMode::Ministur && !self.transcript_slots.is_empty() {
             self.transcript_slots.clear();
         }
+        self.refresh_tui_overlay();
         self.ui.content = if self.active_session.is_none() {
             MainContent::Welcome {
                 sessions: self
@@ -2959,7 +3005,7 @@ impl AppModel {
                     .collect(),
                 unexpected_close: self.unexpected_shutdown,
             }
-        } else if self.settings.view_mode == PersistedViewMode::Ministur {
+        } else if self.settings.view_mode == PersistedViewMode::Ministur && !self.tui_overlay {
             match self.active_session.and_then(|id| self.manager.session(id)) {
                 Some(session)
                     if matches!(
@@ -3016,9 +3062,47 @@ impl AppModel {
                             }
                         }
                         live_tail.reverse();
+                        if live_working {
+                            // The turn is still running: its token footer is shown live instead.
+                            if matches!(
+                                transcript_blocks.last(),
+                                Some(MinisturBlock::Paragraph(sp))
+                                    if sp.len() == 1
+                                        && sp[0].kind == SpanKind::Dim
+                                        && sp[0].text.starts_with("↓ ")
+                            ) {
+                                transcript_blocks.pop();
+                            }
+                        }
                         transcript_blocks.extend(live_tail);
                         parsed.data.blocks = transcript_blocks;
                         parsed.has_real_messages = true;
+                    }
+                    // Live "working" row (verb · elapsed · tokens), the finished-turn summary and the
+                    // permission-mode chip, taken from what Claude itself shows.
+                    if agent_kind == ProcessAgent::Claude {
+                        let screen = crate::claude_screen::analyze(&snap.raw_text);
+                        if live_working {
+                            if let Some(w) = &screen.working {
+                                while matches!(
+                                    parsed.data.blocks.last(),
+                                    Some(MinisturBlock::Thinking(_))
+                                ) {
+                                    parsed.data.blocks.pop();
+                                }
+                                parsed.data.blocks.push(MinisturBlock::Thinking(w.label()));
+                            }
+                        } else if let Some(done) = &screen.finished
+                            && !parsed.data.blocks.is_empty()
+                        {
+                            parsed.data.blocks.push(MinisturBlock::Paragraph(vec![StyledSpan {
+                                text: format!("✻ {done}"),
+                                kind: SpanKind::Dim,
+                            }]));
+                        }
+                        if let Some(mode) = &screen.mode {
+                            parsed.data.chips = vec![(mode_chip_label(mode), false)];
+                        }
                     }
                     let has_real_messages = parsed.has_real_messages;
                     let parsed_model = parsed.parsed_model.clone();
@@ -3733,8 +3817,7 @@ impl AppModel {
                 {
                     let agent = session.info.agent;
                     let is_img = crate::clipboard::is_image_file_path(&path);
-                    let in_ministur = self.settings.view_mode == PersistedViewMode::Ministur
-                        && agent != ProcessAgent::Shell;
+                    let in_ministur = self.ministur_view_active() && agent != ProcessAgent::Shell;
                     if in_ministur {
                         if is_img {
                             let label = path
@@ -4061,8 +4144,7 @@ impl AppModel {
         if !session.info.tab_open {
             return Effects::damage(DamageKind::None);
         }
-        let is_ministur = self.settings.view_mode == PersistedViewMode::Ministur
-            && session.info.agent != ProcessAgent::Shell;
+        let is_ministur = self.ministur_view_active() && session.info.agent != ProcessAgent::Shell;
         let Some(terminal) = session.terminal() else {
             return Effects::damage(DamageKind::None);
         };
@@ -5359,7 +5441,7 @@ impl AppModel {
     }
 
     fn reduce_key(&mut self, key: AppKey, text: Option<&str>, mods: KeyMods) -> Effects {
-        let ministur_active = self.settings.view_mode == PersistedViewMode::Ministur
+        let ministur_active = self.ministur_view_active()
             && !self.ui.picker.open
             && self.ui.confirm.is_none()
             && self.ui.settings_panel.is_none()
@@ -5427,6 +5509,17 @@ impl AppModel {
                         ..Effects::default()
                     };
                 }
+                if matches!(&key, AppKey::Char(c) if c.eq_ignore_ascii_case("c"))
+                    && !mods.shift
+                    && self.ministur_selection_range().is_none()
+                {
+                    // No selection: Ctrl+C is the agent's interrupt.
+                    return Effects {
+                        damage: DamageKind::None,
+                        forward_terminal_key: true,
+                        ..Effects::default()
+                    };
+                }
                 if matches!(&key, AppKey::Char(c) if c.eq_ignore_ascii_case("x"))
                     && !mods.shift
                     && let Some(sel) = self.ministur_cut_selection()
@@ -5439,7 +5532,25 @@ impl AppModel {
                     };
                 }
             }
+            // With an empty composer these keys belong to the agent TUI (answer a prompt, interrupt,
+            // cycle the permission mode), so they are forwarded instead of swallowed.
+            let composer_empty =
+                self.ministur_input.is_empty() && self.ministur_attachments.is_empty();
+            let forward = Effects {
+                damage: DamageKind::None,
+                forward_terminal_key: true,
+                ..Effects::default()
+            };
             match key {
+                AppKey::Enter if composer_empty && !mods.ctrl && !mods.shift && !mods.alt => {
+                    return forward;
+                }
+                AppKey::Escape if composer_empty && !mods.ctrl && !mods.alt => {
+                    return forward;
+                }
+                AppKey::Tab if mods.shift && !mods.ctrl && !mods.alt => {
+                    return forward;
+                }
                 AppKey::Enter if (mods.ctrl || mods.shift) && !mods.alt => {
                     self.ministur_insert_text("\n");
                     self.sync_ui();
@@ -6506,6 +6617,172 @@ mod tests {
         let _ = model.reduce_hit(HitTarget::SettingsToggleFinishSound, (0.0, 0.0));
         assert!(model.settings.finish_sound);
         assert!(model.take_sound_request(), "switching on previews the sound");
+    }
+
+    /// Manual probe (needs a real `claude`; uses no tokens): captures what the Claude TUI draws
+    /// for `/resume` so the Ministür parser can be designed on real output.
+    /// `MINY_PROBE_OUT=<dir> cargo test -p ade-app claude_tui_probe -- --ignored`.
+    #[test]
+    #[ignore]
+    fn claude_tui_probe() {
+        let Some(out) = std::env::var_os("MINY_PROBE_OUT") else {
+            return;
+        };
+        let out = std::path::PathBuf::from(out);
+        let cwd = std::env::var_os("MINY_PROBE_CWD")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap());
+        let mut manager = SessionManager::default();
+        let id = manager.spawn(ProcessAgent::Claude, &cwd, None).expect("spawn claude");
+        let snapshot = |manager: &SessionManager, name: &str| {
+            let text = manager
+                .session(id)
+                .map(crate::ministur_parse::read_terminal_grid_text)
+                .unwrap_or_default();
+            std::fs::write(out.join(name), text).unwrap();
+        };
+        let write = |manager: &SessionManager, bytes: &[u8]| {
+            manager.session(id).unwrap().terminal().unwrap().write(bytes.to_vec());
+        };
+        std::thread::sleep(Duration::from_secs(12));
+        snapshot(&manager, "1_idle.txt");
+        write(&manager, b"/resume");
+        std::thread::sleep(Duration::from_millis(800));
+        snapshot(&manager, "2_typed_slash.txt");
+        write(&manager, b"\r");
+        std::thread::sleep(Duration::from_secs(4));
+        snapshot(&manager, "3_resume_picker.txt");
+        write(&manager, b"\x1b[B");
+        std::thread::sleep(Duration::from_millis(700));
+        snapshot(&manager, "4_picker_down.txt");
+        write(&manager, b"");
+        write(&manager, &[0x1b]);
+        std::thread::sleep(Duration::from_secs(1));
+        write(&manager, b"/model");
+        write(&manager, b"\r");
+        std::thread::sleep(Duration::from_secs(2));
+        snapshot(&manager, "5_model_picker.txt");
+        write(&manager, &[0x1b]);
+        std::thread::sleep(Duration::from_millis(500));
+        manager.clear();
+    }
+
+    /// Manual probe #2: one tiny turn to record the live "working" lines (thinking, tokens).
+    #[test]
+    #[ignore]
+    fn claude_working_probe() {
+        let Some(out) = std::env::var_os("MINY_PROBE_OUT") else {
+            return;
+        };
+        let out = std::path::PathBuf::from(out);
+        let cwd = std::env::var_os("MINY_PROBE_CWD")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap());
+        let mut manager = SessionManager::default();
+        let id = manager.spawn(ProcessAgent::Claude, &cwd, None).expect("spawn claude");
+        std::thread::sleep(Duration::from_secs(12));
+        let send = |m: &SessionManager, b: &[u8]| {
+            m.session(id).unwrap().terminal().unwrap().write(b.to_vec());
+        };
+        send(&manager, b"Reply with exactly the single word: ok");
+        std::thread::sleep(Duration::from_millis(600));
+        send(&manager, b"\r");
+        let mut last = String::new();
+        let mut frames = String::new();
+        for i in 0..40 {
+            std::thread::sleep(Duration::from_millis(500));
+            let text = manager
+                .session(id)
+                .map(crate::ministur_parse::read_terminal_grid_text)
+                .unwrap_or_default();
+            if text != last {
+                frames.push_str(&format!("=== frame {i} \n\n{text}\n\n"));
+                last = text;
+            }
+        }
+        std::fs::write(out.join("working_frames.txt"), frames).unwrap();
+        manager.clear();
+    }
+
+    #[test]
+    fn agent_overlay_shows_the_terminal_and_forwards_keys_in_ministur() {
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut model = AppModel::new(Arc::new(|| {}));
+        model.settings.view_mode = PersistedViewMode::Ministur;
+        model.ui.view_mode = ViewMode::Ministur;
+        model.reduce(AppEvent::SpawnCustom {
+            agent: ProcessAgent::Codex,
+            cwd: std::env::current_dir().unwrap(),
+            program: "cmd.exe".into(),
+            args: vec![
+                "/C".into(),
+                "echo Resume session& echo.& echo   Enter to select - Esc to cancel& ping -n 20 127.0.0.1 >NUL".into(),
+            ],
+        });
+        // Wait for the fake picker to be drawn on the terminal grid.
+        let id = model.active_session.expect("session");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = model
+                .manager
+                .session(id)
+                .map(crate::ministur_parse::read_terminal_grid_text)
+                .unwrap_or_default();
+            if text.contains("Esc to cancel") || Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        model.reduce(AppEvent::TerminalWake);
+        model.sync_ui();
+        assert!(model.tui_overlay, "picker hint opens the overlay");
+        assert!(
+            matches!(model.ui.content, MainContent::ExternalTerminal { .. }),
+            "overlay shows the terminal itself"
+        );
+        // Keys reach the agent: Enter selects, arrows navigate, Esc cancels.
+        for key in [AppKey::Enter, AppKey::Up, AppKey::Down, AppKey::Escape] {
+            let eff = model.reduce(AppEvent::KeyPress {
+                key: key.clone(),
+                text: None,
+                mods: KeyMods::default(),
+            });
+            assert!(eff.forward_terminal_key, "{key:?} must be forwarded during an overlay");
+        }
+        model.manager.clear();
+    }
+
+    #[test]
+    fn empty_composer_forwards_agent_keys_but_a_draft_keeps_enter_for_sending() {
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut model = AppModel::new(Arc::new(|| {}));
+        model.settings.view_mode = PersistedViewMode::Ministur;
+        model.ui.view_mode = ViewMode::Ministur;
+        model.reduce(AppEvent::SpawnCustom {
+            agent: ProcessAgent::Codex,
+            cwd: std::env::current_dir().unwrap(),
+            program: "cmd.exe".into(),
+            args: vec!["/C".into(), "ping -n 20 127.0.0.1 >NUL".into()],
+        });
+        model.sync_ui();
+        assert!(!model.tui_overlay);
+        let press = |model: &mut AppModel, key: AppKey, mods: KeyMods| {
+            model.reduce(AppEvent::KeyPress { key, text: None, mods })
+        };
+        assert!(press(&mut model, AppKey::Enter, KeyMods::default()).forward_terminal_key);
+        assert!(press(&mut model, AppKey::Escape, KeyMods::default()).forward_terminal_key);
+        let shift = KeyMods { shift: true, ..KeyMods::default() };
+        assert!(press(&mut model, AppKey::Tab, shift).forward_terminal_key);
+        let ctrl = KeyMods { ctrl: true, ..KeyMods::default() };
+        assert!(press(&mut model, AppKey::Char("c".into()), ctrl).forward_terminal_key);
+        // With a draft the same keys edit / send the composer instead of reaching the agent.
+        model.ministur_input = "merhaba".into();
+        model.ministur_cursor = model.ministur_input.len();
+        assert!(
+            !press(&mut model, AppKey::Enter, KeyMods::default()).forward_terminal_key,
+            "Enter with a draft sends the message, it is not forwarded as a bare key"
+        );
+        model.manager.clear();
     }
 
     #[test]

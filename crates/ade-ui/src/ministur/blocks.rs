@@ -18,7 +18,10 @@ use crate::theme::{
 use super::cards::{
     draw_approval_card, draw_delegation_error, draw_delegation_returned, draw_delegation_sent,
 };
-use super::measure::{layout_inline_spans, measure_tool_row_height, wrap_lines_measured};
+use super::measure::{
+    TABLE_FONT, TABLE_LINE_H, TABLE_PAD_X, TABLE_PAD_Y, layout_inline_spans, measure_tool_row_height,
+    table_layout, weight_for, wrap_lines_measured,
+};
 
 pub(super) fn draw_block(
     dl: &mut DisplayList,
@@ -31,6 +34,7 @@ pub(super) fn draw_block(
     match block {
         MinisturBlock::UserBubble(text) => draw_user_bubble(dl, painter, theme, rect, text),
         MinisturBlock::Thinking(label) => draw_thinking(dl, painter, theme, rect, label, motion),
+        MinisturBlock::Table { header, rows } => draw_table(dl, painter, theme, rect, header, rows),
         MinisturBlock::ToolGroup(rows) => draw_tool_group(dl, painter, theme, rect, rows, motion),
         MinisturBlock::Paragraph(spans) => draw_paragraph(dl, painter, theme, rect, spans),
         MinisturBlock::CodeBlock { language, lines } => {
@@ -395,6 +399,70 @@ fn draw_tool_group(
     }
 }
 
+fn draw_table(
+    dl: &mut DisplayList,
+    painter: &mut CpuPainter,
+    theme: &Theme,
+    rect: Rect,
+    header: &[String],
+    rows: &[Vec<String>],
+) {
+    let c = &theme.colors;
+    let layout = table_layout(painter, rect.w, header, rows);
+    let grid = with_alpha(c.line_iz, 0.75);
+    fill_rect(dl, rect, c.bg_blok, R_ROW);
+    let head_h = layout.row_h[0];
+    fill_rect(
+        dl,
+        Rect::new(rect.x + 1.0, rect.y + 1.0, rect.w - 2.0, head_h - 1.0),
+        c.bg_kuyu,
+        0.0,
+    );
+    dl.push(Command::PushClip(rect));
+    let mut y = rect.y;
+    for (r, h) in layout.row_h.iter().enumerate() {
+        if r > 0 {
+            fill_rect(dl, Rect::new(rect.x, y, rect.w, 1.0), grid, 0.0);
+        }
+        let mut x = rect.x;
+        for (col, cw) in layout.col_w.iter().enumerate() {
+            if col > 0 {
+                fill_rect(dl, Rect::new(x, y, 1.0, *h), grid, 0.0);
+            }
+            for (i, line) in layout.cells[r][col].iter().enumerate() {
+                if line.is_empty() {
+                    continue;
+                }
+                draw_text_centered(
+                    dl,
+                    painter,
+                    line,
+                    x + TABLE_PAD_X,
+                    y + TABLE_PAD_Y + i as f32 * TABLE_LINE_H,
+                    TABLE_LINE_H,
+                    TABLE_FONT,
+                    FontFamily::Ui,
+                    if r == 0 { Weight::Bold } else { Weight::Regular },
+                    if r == 0 { c.text_baslik } else { c.text_govde },
+                    TextAlign::Left,
+                    Some((cw - 2.0 * TABLE_PAD_X).max(24.0)),
+                );
+            }
+            x += cw;
+        }
+        y += h;
+    }
+    dl.push(Command::PopClip);
+    fill_rect_stroked(
+        dl,
+        rect,
+        crate::theme::TRANSPARENT,
+        R_ROW,
+        with_alpha(c.line_iz, 0.9),
+        1.0,
+    );
+}
+
 fn draw_paragraph(
     dl: &mut DisplayList,
     painter: &mut CpuPainter,
@@ -420,7 +488,7 @@ fn draw_paragraph(
                 24.0,
                 size,
                 font,
-                Weight::Regular,
+                weight_for(run.kind),
                 span_color(theme, run.kind),
                 TextAlign::Left,
                 Some((rect.x + rect.w - lx).max(16.0)),

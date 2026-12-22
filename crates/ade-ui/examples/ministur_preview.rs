@@ -58,6 +58,24 @@ fn main() {
             }
         }
     }
+    if has("longtabs") {
+        let template = state.sessions[0].clone();
+        state.sessions.clear();
+        state.open_tabs.clear();
+        for i in 0..7 {
+            let mut e = template.clone();
+            e.id = format!("s{i}");
+            e.title = if i % 2 == 0 {
+                "Web Tasarımı final projesi gereksinimleri ve moodboard".to_owned()
+            } else {
+                "projeler".to_owned()
+            };
+            e.children.clear();
+            state.open_tabs.push(e.id.clone());
+            state.sessions.push(e);
+        }
+        state.active_session = Some("s3".into());
+    }
     state.content = MainContent::Ministur(d);
     let theme = Theme::for_color_theme(ColorTheme::Nane);
     let mut painter = CpuPainter::new(w as u32, h as u32, 1.0, &root);
