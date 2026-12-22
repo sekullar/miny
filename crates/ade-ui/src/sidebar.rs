@@ -611,15 +611,36 @@ pub fn draw_sidebar_live(
                 let child_count = session.children.len();
                 for (c_idx, child) in session.children.iter().enumerate() {
                     let has_next = c_idx + 1 < child_count;
-                    draw_child_row(
-                        dl,
-                        painter,
-                        theme,
-                        Rect::new(x, ly, w, CHILD_ROW_H),
-                        child,
-                        has_next,
-                    );
-                    ly += CHILD_ROW_H + 2.0;
+                    let slot_h = CHILD_ROW_H + 2.0;
+                    let key = crate::motion::child_row_key(&session.id, child);
+                    let p = state.motion.child_enter.get(&key).copied().unwrap_or(1.0);
+                    if p >= 0.999 {
+                        draw_child_row(
+                            dl,
+                            painter,
+                            theme,
+                            Rect::new(x, ly, w, CHILD_ROW_H),
+                            child,
+                            has_next,
+                        );
+                    } else {
+                        // Soft entrance: the row slides down out of its parent while the rows below
+                        // glide aside, fading in. Clipped to the slot that is opening.
+                        let open_h = (slot_h * p).max(1.0);
+                        dl.push(Command::PushClip(Rect::new(x, ly, w, open_h)));
+                        dl.push(Command::Opacity(p.clamp(0.0, 1.0)));
+                        draw_child_row(
+                            dl,
+                            painter,
+                            theme,
+                            Rect::new(x, ly - (1.0 - p) * slot_h, w, CHILD_ROW_H),
+                            child,
+                            has_next,
+                        );
+                        dl.push(Command::Opacity(1.0));
+                        dl.push(Command::PopClip);
+                    }
+                    ly += slot_h * p;
                 }
             }
         }

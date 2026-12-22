@@ -1455,7 +1455,7 @@ pub fn draw_toast_animated(
 pub struct SettingsPanelLayout {
     pub card: Rect,
     pub group_headers: [(Rect, &'static str); 4],
-    pub rows: [Rect; 12],
+    pub rows: [Rect; 13],
     pub tool_btns: [Rect; 3],
     pub view_code: Rect,
     pub view_ministur: Rect,
@@ -1476,6 +1476,7 @@ pub struct SettingsPanelLayout {
     pub ram_val: Rect,
     pub ram_inc: Rect,
     pub restore_toggle: Rect,
+    pub finish_sound_toggle: Rect,
     pub close_btn: Rect,
 }
 
@@ -1487,8 +1488,8 @@ pub fn compute_settings_panel_layout(layout: &WindowLayout) -> SettingsPanelLayo
     let group_h = 18.0;
     let group_gap_above = 8.0;
     let group_gap_below = 4.0;
-    let row_h = 32.0;
-    let theme_row_h = 54.0;
+    let row_h = 30.0;
+    let theme_row_h = 52.0;
     let row_gap = 4.0;
     // Group 0 (Görünüm): 3 rows (row 1 = theme_row_h) -> 2*34 + 56 + 2*4 = 132
     // Group 1 (Kota): 4 rows -> 4*34 + 3*4 = 148
@@ -1497,7 +1498,7 @@ pub fn compute_settings_panel_layout(layout: &WindowLayout) -> SettingsPanelLayo
         + group_gap_above * 3.0
         + (row_h * 2.0 + theme_row_h + row_gap * 2.0)
         + (row_h * 4.0 + row_gap * 3.0)
-        + (row_h * 4.0 + row_gap * 3.0)
+        + (row_h * 5.0 + row_gap * 4.0)
         + row_h;
     let footer_h = 32.0;
     let desired_h = pad + header_h + 10.0 + groups_total_h + 12.0 + footer_h + pad;
@@ -1514,7 +1515,7 @@ pub fn compute_settings_panel_layout(layout: &WindowLayout) -> SettingsPanelLayo
         (Rect::default(), "Gelişmiş"),
         (Rect::default(), "Araçlar"),
     ];
-    let mut rows = [Rect::default(); 12];
+    let mut rows = [Rect::default(); 13];
 
     // Group 0: Görünüm (rows 0, 1, 2)
     group_headers[0].0 = Rect::new(inner_x + 2.0, y, inner_w - 4.0, group_h);
@@ -1533,20 +1534,20 @@ pub fn compute_settings_panel_layout(layout: &WindowLayout) -> SettingsPanelLayo
         y += row_h + if idx < 3 { row_gap } else { 0.0 };
     }
 
-    // Group 2: Gelişmiş (rows 7, 8, 9, 10)
+    // Group 2: Gelişmiş (rows 7, 8, 9, 10, 11)
     y += group_gap_above;
     group_headers[2].0 = Rect::new(inner_x + 2.0, y, inner_w - 4.0, group_h);
     y += group_h + group_gap_below;
-    for (idx, row) in rows[7..=10].iter_mut().enumerate() {
+    for (idx, row) in rows[7..=11].iter_mut().enumerate() {
         *row = Rect::new(inner_x, y, inner_w, row_h);
-        y += row_h + if idx < 3 { row_gap } else { 0.0 };
+        y += row_h + if idx < 4 { row_gap } else { 0.0 };
     }
 
-    // Group 3: Araçlar (row 11)
+    // Group 3: Araçlar (row 12)
     y += group_gap_above;
     group_headers[3].0 = Rect::new(inner_x + 2.0, y, inner_w - 4.0, group_h);
     y += group_h + group_gap_below;
-    rows[11] = Rect::new(inner_x, y, inner_w, row_h);
+    rows[12] = Rect::new(inner_x, y, inner_w, row_h);
 
     let ctrl_h = 26.0;
     let row_ctrl_y = |r: Rect| r.y + (r.h - ctrl_h) * 0.5;
@@ -1634,13 +1635,16 @@ pub fn compute_settings_panel_layout(layout: &WindowLayout) -> SettingsPanelLayo
     // Row 10 (Gelişmiş): Açılışta oturumları geri yükle
     let restore_toggle = Rect::new(right_x - toggle_w, row_ctrl_y(rows[10]), toggle_w, ctrl_h);
 
-    // Row 11 (Araçlar): three install / sign-in buttons (Claude, Codex, agy)
+    // Row 11 (Gelişmiş): Bitiş sesi
+    let finish_sound_toggle = Rect::new(right_x - toggle_w, row_ctrl_y(rows[11]), toggle_w, ctrl_h);
+
+    // Row 12 (Araçlar): three install / sign-in buttons (Claude, Codex, agy)
     let tool_w = 92.0;
     let mut tool_btns = [Rect::default(); 3];
     for (i, slot) in tool_btns.iter_mut().enumerate() {
         *slot = Rect::new(
             right_x - (3 - i) as f32 * tool_w - (2 - i) as f32 * 4.0,
-            row_ctrl_y(rows[11]),
+            row_ctrl_y(rows[12]),
             tool_w,
             ctrl_h,
         );
@@ -1674,6 +1678,7 @@ pub fn compute_settings_panel_layout(layout: &WindowLayout) -> SettingsPanelLayo
         ram_val,
         ram_inc,
         restore_toggle,
+        finish_sound_toggle,
         close_btn,
     }
 }
@@ -1790,6 +1795,7 @@ pub fn draw_settings_panel_animated(
         "Kaydırma hızı",
         "RAM uyarı eşiği",
         "Açılışta oturumları geri yükle",
+        "Bitiş sesi",
         "Kurulum ve giriş",
     ];
 
@@ -2301,6 +2307,12 @@ pub fn draw_settings_panel_animated(
         data.restore_sessions,
         true,
         HitTarget::SettingsToggleRestore,
+    );
+    draw_toggle(
+        sl.finish_sound_toggle,
+        data.finish_sound,
+        true,
+        HitTarget::SettingsToggleFinishSound,
     );
 
     // Araçlar: [Claude · Kur|Giriş] [Codex · ...] [agy · ...]

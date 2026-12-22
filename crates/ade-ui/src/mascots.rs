@@ -83,9 +83,9 @@ pub const MASCOT_FRAME_INTERVAL_MS: u64 = 33;
 pub const MASCOT_SLEEP_AFTER_SECS: f32 = 18.0;
 /// Dedicated bottom promenade strip height reserved inside Ministür when mascots are enabled
 /// so roaming mascots NEVER overlap conversation text blocks.
-pub const MASCOT_STAGE_H: f32 = 58.0;
+pub const MASCOT_STAGE_H: f32 = 40.0;
 /// Logical sprite size on the roaming stage.
-pub const MASCOT_STAGE_SPRITE_SIZE: f32 = 48.0;
+pub const MASCOT_STAGE_SPRITE_SIZE: f32 = 32.0;
 
 /// Autonomous behavior state of a roaming Ministür mascot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -486,14 +486,19 @@ impl MascotWalker {
     }
 }
 
-/// Compute the dedicated bottom promenade strip inside Ministür `content_rect`.
+/// Width of the zone the mascot walks in (right end of the column, above the composer's "Gönder").
+const MASCOT_ZONE_W: f32 = 260.0;
+
+/// Compute the strip the mascot walks on: it stands directly on the composer card's top edge
+/// (`content_rect` ends `MAIN_GAP` above the composer) and takes no layout space from the stream.
 pub fn compute_mascot_stage_rect(content_rect: Rect, col_x: f32, col_w: f32) -> Rect {
-    let stage_h = MASCOT_STAGE_H.min((content_rect.h * 0.25).max(40.0));
+    let zone_w = MASCOT_ZONE_W.min(col_w);
+    let bottom = content_rect.y + content_rect.h + crate::theme::MAIN_GAP;
     Rect::new(
-        col_x,
-        (content_rect.y + content_rect.h - stage_h).max(content_rect.y),
-        col_w,
-        stage_h,
+        col_x + col_w - zone_w,
+        (bottom - MASCOT_STAGE_H).max(content_rect.y),
+        zone_w,
+        MASCOT_STAGE_H,
     )
 }
 
@@ -504,7 +509,7 @@ pub fn compute_mascot_hit_rect(stage_rect: Rect, pose: MascotPose) -> Rect {
     let pad_x = 10.0_f32;
     let travel_w = (stage_rect.w - sprite - pad_x * 2.0).max(0.0);
     let x = (stage_rect.x + pad_x + pose.x_norm.clamp(0.0, 1.0) * travel_w).round();
-    let base_y = (stage_rect.y + stage_rect.h - sprite + 2.0).round();
+    let base_y = (stage_rect.y + stage_rect.h - sprite + 1.0).round();
     // Include generous vertical headroom for hops + floating status/zZz/heart badges
     Rect::new(x - 10.0, (base_y - 18.0).max(stage_rect.y - 12.0), sprite + 20.0, sprite + 24.0)
 }
@@ -522,20 +527,14 @@ pub fn draw_mascot_roaming_stage(
     pose: MascotPose,
 ) {
     let c = &theme.colors;
-    // Ultra-subtle ground hairline so the promenade feels grounded without boxing the mascot in
-    let floor_y = (stage_rect.y + stage_rect.h - 4.0).round();
-    fill_rect(
-        dl,
-        Rect::new(stage_rect.x, floor_y, stage_rect.w, 1.0),
-        with_alpha(c.line_iz, 0.38),
-        0.0,
-    );
+    // The composer card's top border is the ground; only a soft contact shadow is drawn.
+    let floor_y = (stage_rect.y + stage_rect.h).round();
 
     let sprite = MASCOT_STAGE_SPRITE_SIZE.min(stage_rect.h - 10.0).max(32.0);
     let pad_x = 10.0_f32;
     let travel_w = (stage_rect.w - sprite - pad_x * 2.0).max(0.0);
     let sx = (stage_rect.x + pad_x + pose.x_norm.clamp(0.0, 1.0) * travel_w).round();
-    let base_y = (stage_rect.y + stage_rect.h - sprite + 2.0).round();
+    let base_y = (stage_rect.y + stage_rect.h - sprite + 1.0).round();
     let sy = (base_y + pose.hop_y).round();
 
     // Soft ground contact shadow that narrows slightly while airborne

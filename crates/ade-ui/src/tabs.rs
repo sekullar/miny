@@ -812,27 +812,29 @@ pub(crate) fn draw_session_header_live(
     let c = &theme.colors;
     let mut lx = rect.x + 6.0;
 
-    draw_text_centered(
-        dl,
-        painter,
-        &data.title,
-        lx,
-        rect.y,
-        rect.h,
-        FONT_SESSION_TITLE,
-        FontFamily::Ui,
-        Weight::Bold,
-        c.text_baslik,
-        TextAlign::Left,
-        None,
-    );
-    lx += measure_width(
-        painter,
-        &data.title,
-        FONT_SESSION_TITLE,
-        FontFamily::Ui,
-        Weight::Bold,
-    ) + 14.0;
+    if !data.title.is_empty() {
+        draw_text_centered(
+            dl,
+            painter,
+            &data.title,
+            lx,
+            rect.y,
+            rect.h,
+            FONT_SESSION_TITLE,
+            FontFamily::Ui,
+            Weight::Bold,
+            c.text_baslik,
+            TextAlign::Left,
+            None,
+        );
+        lx += measure_width(
+            painter,
+            &data.title,
+            FONT_SESSION_TITLE,
+            FontFamily::Ui,
+            Weight::Bold,
+        ) + 14.0;
+    }
 
     // Right side first: View toggle ("Code" | "Ministür") with spring-sliding thumb!
     let toggle_layout = compute_session_header_toggle(painter, rect);

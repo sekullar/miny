@@ -29,6 +29,7 @@ fn main() {
         can_decrease_scroll_speed: true,
         can_increase_scroll_speed: true,
         tools_installed: [true, false, false],
+        finish_sound: true,
     });
     let theme = Theme::for_color_theme(ColorTheme::Nane);
     let mut painter = CpuPainter::new(w as u32, h as u32, 1.0, &root);

@@ -613,6 +613,7 @@ mod tests {
                 claude_status_enabled: false,
                 agy_auto_refresh_on_startup: false,
                 ministur_mascots: true,
+                finish_sound: false,
                 scroll_speed_pct: 150,
                 claude_probe_without_message: false,
                 quota_display_mode: PersistedQuotaDisplayMode::Remaining,

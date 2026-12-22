@@ -548,6 +548,56 @@ impl TranscriptTail {
     }
 }
 
+/// Bytes read from the end of a transcript when looking for the session title.
+const TITLE_TAIL_BYTES: u64 = 256 * 1024;
+const MAX_TITLE_CHARS: usize = 60;
+
+/// Latest Claude-generated session title (`{"type":"ai-title","aiTitle":"..."}`), read from the
+/// tail of the transcript. Only that single field is parsed; nothing else is kept.
+pub fn read_ai_title(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(TITLE_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    file.take(TITLE_TAIL_BYTES).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    for line in text.lines().rev() {
+        if !line.contains("\"ai-title\"") || line.len() > MAX_LINE_BYTES {
+            continue;
+        }
+        let Ok(JsonValue::Object(fields)) = parse(line) else {
+            continue;
+        };
+        let is_title = fields
+            .iter()
+            .any(|(k, v)| k == "type" && matches!(v, JsonValue::String(t) if t == "ai-title"));
+        if !is_title {
+            continue;
+        }
+        if let Some((_, JsonValue::String(title))) = fields.iter().find(|(k, _)| k == "aiTitle") {
+            return sanitize_title(title);
+        }
+    }
+    None
+}
+
+fn sanitize_title(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out: String = trimmed.chars().take(MAX_TITLE_CHARS).collect();
+    if trimmed.chars().count() > MAX_TITLE_CHARS {
+        out.push('…');
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,6 +752,22 @@ mod tests {
         let mut tail = TranscriptTail::open(path);
         assert!(tail.refresh());
         assert_eq!(tail.items().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_the_latest_ai_title_from_the_tail_only() {
+        let dir = temp_dir("title");
+        let path = dir.join("t.jsonl");
+        let body = format!(
+            "{{\"type\":\"ai-title\",\"aiTitle\":\"Eski ad\"}}\n{USER_LINE}\n{{\"type\":\"ai-title\",\"aiTitle\":\"Windows  performans\\taraci\"}}\n{USER_LINE}\n"
+        );
+        std::fs::write(&path, body).unwrap();
+        assert_eq!(read_ai_title(&path).as_deref(), Some("Windows performans araci"));
+        std::fs::write(&path, format!("{USER_LINE}\n")).unwrap();
+        assert_eq!(read_ai_title(&path), None);
+        std::fs::write(&path, "{\"type\":\"ai-title\",\"aiTitle\":\"   \"}\n").unwrap();
+        assert_eq!(read_ai_title(&path), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -757,6 +757,8 @@ pub struct UiMotionState {
     pub tab_anims: HashMap<String, TabAnim>,
     /// Brief collapsing tab ghosts while closing tabs shrink away.
     pub closing_tabs: Vec<ClosingTabGhost>,
+    /// Entrance progress (`0.0..1.0`) of delegated child session rows, keyed by [`child_row_key`].
+    pub child_enter: HashMap<String, f32>,
     /// Per-session-id sidebar row hover amount (`0.0..=1.0`).
     pub row_hover: HashMap<String, f32>,
     /// Spring-interpolated vertical `y` of the sidebar selected-row highlight pill.
@@ -800,12 +802,18 @@ pub struct UiMotionState {
     pub ministur_stream_reveal: f32,
 }
 
+/// Stable key of a delegated child row (children carry no id of their own).
+pub fn child_row_key(parent_id: &str, child: &crate::sample::ChildSessionItem) -> String {
+    format!("{parent_id}#{}#{:?}", child.title, child.provider)
+}
+
 impl Default for UiMotionState {
     fn default() -> Self {
         Self {
             active_tab_pill: None,
             tab_anims: HashMap::new(),
             closing_tabs: Vec::new(),
+            child_enter: HashMap::new(),
             row_hover: HashMap::new(),
             selected_row_y: None,
             ring_pct: HashMap::new(),
@@ -978,6 +986,8 @@ pub struct UiMotionController {
     header_ring_spring: Option<SpringState>,
     known_badges: HashMap<String, CornerBadge>,
     badge_springs: HashMap<String, SpringState>,
+    child_springs: HashMap<String, SpringState>,
+    known_children: std::collections::HashSet<String>,
     // View toggle thumb (0.0 Code .. 1.0 Ministür)
     view_toggle: SpringState,
     // RAM banner
@@ -1048,6 +1058,8 @@ impl UiMotionController {
             header_ring_spring: None,
             known_badges: HashMap::new(),
             badge_springs: HashMap::new(),
+            child_springs: HashMap::new(),
+            known_children: std::collections::HashSet::new(),
             view_toggle: SpringState::settled(0.0, SpringSpec::CRITICALLY_DAMPED),
             banner_visible: false,
             banner_spring: SpringState::settled(0.0, SpringSpec::BANNER),
@@ -1449,6 +1461,21 @@ impl UiMotionController {
         self.known_badges.retain(|k, _| active_ids.contains(&k.as_str()));
         self.row_hover_springs.retain(|k, _| active_ids.contains(&k.as_str()));
 
+        // 3b. Delegated child rows slide in from beneath their parent session.
+        let mut current_children: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for s in &ui.sessions {
+            for child in &s.children {
+                let key = child_row_key(&s.id, child);
+                if !self.known_children.contains(&key) && !first_sync && !self.reduced_motion {
+                    self.child_springs
+                        .insert(key.clone(), SpringState::new(0.0, 1.0, SpringSpec::CRITICALLY_DAMPED));
+                }
+                current_children.insert(key);
+            }
+        }
+        self.child_springs.retain(|k, _| current_children.contains(k));
+        self.known_children = current_children;
+
         for s in &ui.sessions {
             if let Some(pct) = s.context_pct() {
                 let target = f32::from(pct);
@@ -1722,6 +1749,7 @@ impl UiMotionController {
                 .as_ref()
                 .is_some_and(SpringState::is_animating)
             || self.badge_springs.values().any(SpringState::is_animating)
+            || self.child_springs.values().any(SpringState::is_animating)
             || self.view_toggle.is_animating()
             || (self.banner_visible && self.banner_spring.is_animating())
             || (self.in_welcome
@@ -1830,6 +1858,10 @@ impl UiMotionController {
         for sp in self.badge_springs.values_mut() {
             dmg.sidebar |= sp.advance(dt, rm);
         }
+        for sp in self.child_springs.values_mut() {
+            dmg.sidebar |= sp.advance(dt, rm);
+        }
+        self.child_springs.retain(|_, sp| sp.is_animating());
 
         // Session header (Code/Ministür sliding thumb + mini context ring)
         dmg.session_header |= self.view_toggle.advance(dt, rm);
@@ -1950,6 +1982,10 @@ impl UiMotionController {
         for (id, sp) in &self.badge_springs {
             m.badge_pop.insert(id.clone(), sp.value.clamp(0.0, 1.1));
         }
+        m.child_enter.clear();
+        for (key, sp) in &self.child_springs {
+            m.child_enter.insert(key.clone(), sp.value.clamp(0.0, 1.0));
+        }
         m.view_toggle_pos = Some(self.view_toggle.value.clamp(0.0, 1.0));
         m.banner_reveal = if self.banner_visible {
             self.banner_spring.value.clamp(0.0, 1.0)
@@ -2067,6 +2103,7 @@ fn mark_target_region(target: &HitTarget, dmg: &mut MotionDamage) {
         | HitTarget::SettingsColorTheme(_)
         | HitTarget::SettingsRamStep(_)
         | HitTarget::SettingsToggleRestore
+        | HitTarget::SettingsToggleFinishSound
         | HitTarget::SettingsFontStep(_)
         | HitTarget::SettingsToggleClaudeStatus
         | HitTarget::SettingsToggleClaudeProbe
@@ -2109,6 +2146,59 @@ fn sync_popup(was_open: &mut bool, now_open: bool, spring: &mut SpringState, red
 
 #[cfg(test)]
 mod tests {
+    use super::child_row_key;
+
+    #[test]
+    fn delegated_child_rows_slide_in_and_settle() {
+        let mut ui = crate::sample::ui_state_code();
+        let child = ui
+            .sessions
+            .iter_mut()
+            .find(|s| !s.children.is_empty())
+            .expect("sample has a session with a child")
+            .children
+            .pop()
+            .expect("child");
+        let parent_id = ui
+            .sessions
+            .iter()
+            .find(|s| s.title.starts_with("fix/tasklist"))
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| ui.sessions[0].id.clone());
+        let mut ctrl = UiMotionController::new(false);
+        ctrl.sync_targets(&ui);
+        // A new delegated child appears: it must start closed and animate open.
+        let key = child_row_key(&parent_id, &child);
+        ui.sessions
+            .iter_mut()
+            .find(|s| s.id == parent_id)
+            .unwrap()
+            .children
+            .push(child);
+        ctrl.sync_targets(&ui);
+        assert!(ctrl.is_animating());
+        ctrl.apply_to_ui(&mut ui);
+        let start = ui.motion.child_enter.get(&key).copied().expect("entering child");
+        assert!(start < 0.2, "starts nearly closed, got {start}");
+        let mut last = start;
+        for _ in 0..90 {
+            let dmg = ctrl.advance(0.016);
+            ctrl.apply_to_ui(&mut ui);
+            if let Some(v) = ui.motion.child_enter.get(&key) {
+                assert!(*v + 0.001 >= last, "monotonic, no overshoot");
+                assert!(*v <= 1.0);
+                last = *v;
+                assert!(dmg.sidebar || *v >= 0.99);
+            }
+        }
+        assert!(!ctrl.is_animating(), "settles with zero idle cost");
+        assert!(!ui.motion.child_enter.contains_key(&key));
+        // Reduced motion: no entrance animation at all.
+        let mut rm = UiMotionController::new(true);
+        rm.sync_targets(&ui);
+        assert!(!rm.is_animating());
+    }
+
     use super::*;
 
     #[test]
@@ -2383,6 +2473,7 @@ mod tests {
             can_decrease_scroll_speed: true,
             can_increase_scroll_speed: true,
             tools_installed: [true; 3],
+            finish_sound: true,
         });
         assert!(!ctrl.set_pointer_hover(Some(HitTarget::SettingsRamStep(-1)), Some(btn_rect), &ui));
         assert!(!ctrl.set_pointer_pressed(Some(HitTarget::SettingsFontStep(1)), Some(btn_rect), &ui));
@@ -2437,6 +2528,7 @@ mod tests {
             can_decrease_scroll_speed: true,
             can_increase_scroll_speed: true,
             tools_installed: [true; 3],
+            finish_sound: true,
         });
 
         let samples = HitTarget::all_variant_samples();
@@ -2503,6 +2595,8 @@ mod tests {
             blocks: Vec::new(),
             placeholder: "Mesajınızı yazın…".into(),
             composer_text: None,
+            composer_cursor: None,
+            composer_selection: None,
             attachments: Vec::new(),
             chips: Vec::new(),
             send_label: "Gönder".into(),

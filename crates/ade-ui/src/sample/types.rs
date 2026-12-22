@@ -395,6 +395,10 @@ pub struct MinisturData {
     pub blocks: Vec<MinisturBlock>,
     pub placeholder: String,
     pub composer_text: Option<String>,
+    /// UTF-8 byte offset of the caret inside `composer_text` (`None` = end of text).
+    pub composer_cursor: Option<usize>,
+    /// UTF-8 byte range `[start, end)` of the selected text inside `composer_text`.
+    pub composer_selection: Option<(usize, usize)>,
     /// Attached local images/files staged inside the Ministür composer (with remove button).
     pub attachments: Vec<MinisturAttachment>,
     pub chips: Vec<(String, bool)>,

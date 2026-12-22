@@ -104,6 +104,35 @@ pub(super) fn measure_tool_row_height<M: TextMeasure>(
 
 /// Wrap composer text while keeping every space the user typed (including trailing ones), so the
 /// caret advances on Space and double spaces stay visible. Trailing spaces may hang past the edge.
+/// Each line is returned with its UTF-8 byte offset inside `text`, so the caret and the selection
+/// can be placed exactly.
+pub(super) fn wrap_composer_ranges<M: TextMeasure>(
+    measurer: &mut M,
+    text: &str,
+    max_width: f32,
+    size: f32,
+    font: FontFamily,
+    weight: Weight,
+) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    let mut para_start = 0usize;
+    for para in text.split('\n') {
+        let mut local = 0usize;
+        for line in wrap_composer_paragraph(measurer, para, max_width, size, font, weight) {
+            let len = line.len();
+            out.push((line, para_start + local));
+            local += len;
+        }
+        para_start += para.len() + 1;
+    }
+    if out.is_empty() {
+        out.push((String::new(), 0));
+    }
+    out
+}
+
+/// Line texts only (see [`wrap_composer_ranges`]).
+#[cfg(test)]
 pub(super) fn wrap_composer_lines<M: TextMeasure>(
     measurer: &mut M,
     text: &str,
@@ -112,42 +141,53 @@ pub(super) fn wrap_composer_lines<M: TextMeasure>(
     font: FontFamily,
     weight: Weight,
 ) -> Vec<String> {
+    wrap_composer_ranges(measurer, text, max_width, size, font, weight)
+        .into_iter()
+        .map(|(l, _)| l)
+        .collect()
+}
+
+fn wrap_composer_paragraph<M: TextMeasure>(
+    measurer: &mut M,
+    para: &str,
+    max_width: f32,
+    size: f32,
+    font: FontFamily,
+    weight: Weight,
+) -> Vec<String> {
     let mut out = Vec::new();
-    for para in text.split('\n') {
-        let mut current = String::new();
-        for token in para.split_inclusive(' ') {
-            let core = token.trim_end_matches(' ');
-            let fits = |m: &mut M, s: &str| m.text_width(s.trim_end_matches(' '), size, font, weight) <= max_width;
-            let candidate = format!("{current}{token}");
-            if fits(measurer, &candidate) {
-                current = candidate;
-                continue;
-            }
-            if !current.is_empty() {
-                out.push(std::mem::take(&mut current));
-            }
-            if fits(measurer, token) {
-                current = token.to_owned();
-            } else {
-                // Hard-wrap an unbroken token longer than the line.
-                let mut chunk = String::new();
-                for ch in core.chars() {
-                    let mut next = chunk.clone();
-                    next.push(ch);
-                    if !chunk.is_empty() && measurer.text_width(&next, size, font, weight) > max_width {
-                        out.push(std::mem::take(&mut chunk));
-                    }
-                    chunk.push(ch);
-                }
-                chunk.push_str(&token[core.len()..]);
-                current = chunk;
-            }
+    let mut current = String::new();
+    for token in para.split_inclusive(' ') {
+        let core = token.trim_end_matches(' ');
+        let fits = |m: &mut M, s: &str| {
+            m.text_width(s.trim_end_matches(' '), size, font, weight) <= max_width
+        };
+        let candidate = format!("{current}{token}");
+        if fits(measurer, &candidate) {
+            current = candidate;
+            continue;
         }
-        out.push(current);
+        if !current.is_empty() {
+            out.push(std::mem::take(&mut current));
+        }
+        if fits(measurer, token) {
+            current = token.to_owned();
+        } else {
+            // Hard-wrap an unbroken token longer than the line.
+            let mut chunk = String::new();
+            for ch in core.chars() {
+                let mut next = chunk.clone();
+                next.push(ch);
+                if !chunk.is_empty() && measurer.text_width(&next, size, font, weight) > max_width {
+                    out.push(std::mem::take(&mut chunk));
+                }
+                chunk.push(ch);
+            }
+            chunk.push_str(&token[core.len()..]);
+            current = chunk;
+        }
     }
-    if out.is_empty() {
-        out.push(String::new());
-    }
+    out.push(current);
     out
 }
 

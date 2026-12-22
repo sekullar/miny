@@ -548,6 +548,8 @@ pub struct SettingsPanelData {
     pub can_increase_scroll_speed: bool,
     /// Whether the Claude / Codex / agy CLIs were found (drives the `Kur` / `Giriş` buttons).
     pub tools_installed: [bool; 3],
+    /// Play a short sound when an agent session finishes its work.
+    pub finish_sound: bool,
 }
 
 /// Complete live UI state needed to render the Miny main window and compute hit regions.
@@ -696,18 +698,24 @@ impl UiState {
             return ov.clone();
         }
         if let Some(s) = self.active_entry() {
+            // The full path already contains the folder name, so show it alone (no "name · path").
             let meta = match &s.folder_path {
-                Some(path) if !path.is_empty() && path != &s.project => {
-                    format!("{} · {}", s.project, path)
-                }
+                Some(path) if !path.is_empty() => path.clone(),
                 _ => s.project.clone(),
+            };
+            // The title is already visible on the open tab and in the sidebar row: show it in the
+            // header only for sessions without an open tab.
+            let title = if self.open_tabs.iter().any(|id| id == &s.id) {
+                String::new()
+            } else {
+                s.title.clone()
             };
             let ram = s
                 .ram_bytes
                 .map(format_ram_bytes)
                 .unwrap_or_else(|| "—".into());
             SessionHeaderData {
-                title: s.title.clone(),
+                title,
                 meta,
                 context_pct: s.context_pct(),
                 ram,

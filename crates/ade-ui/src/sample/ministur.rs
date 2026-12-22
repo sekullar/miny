@@ -86,6 +86,8 @@ pub fn ministur_main() -> MinisturData {
         ],
         placeholder: "Devam etmesi için bir şey yaz…".into(),
         composer_text: None,
+        composer_cursor: None,
+        composer_selection: None,
         attachments: Vec::new(),
         chips: vec![
             ("@ Dosya".into(), false),
@@ -144,6 +146,8 @@ pub fn ministur_delegation_showcase() -> MinisturData {
         ],
         placeholder: "Devam etmesi için bir şey yaz…".into(),
         composer_text: None,
+        composer_cursor: None,
+        composer_selection: None,
         attachments: Vec::new(),
         chips: vec![
             ("@ Dosya".into(), false),

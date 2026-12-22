@@ -26,8 +26,8 @@ pub use motion::{
     ANIMATION_FRAME_INTERVAL_MS, ClosingTabGhost, CubicBezier, DURATION_LONG, DURATION_MEDIUM,
     DURATION_SHORT, DURATION_WINDOW_HOVER, EXIT_DURATION_FACTOR, InteractiveMotion,
     MAX_STAGGER_TOTAL_SECS, MotionDamage, PopupTransform, STAGGER_STEP_SECS, SpringSpec,
-    SpringState, TabAnim, Tween, UiMotionController, UiMotionState, lerp_f32, lerp_rgba,
-    system_reduced_motion,
+    SpringState, TabAnim, Tween, UiMotionController, UiMotionState, child_row_key, lerp_f32,
+    lerp_rgba, system_reduced_motion,
 };
 #[allow(deprecated)]
 pub use layout::{
@@ -657,6 +657,7 @@ mod tests {
             can_decrease_scroll_speed: true,
             can_increase_scroll_speed: true,
             tools_installed: [true; 3],
+            finish_sound: true,
         });
         let mut dl_set = DisplayList::default();
         let set_layout = crate::render_main_with_terminal(
@@ -682,6 +683,7 @@ mod tests {
             HitTarget::SettingsRamStep(-1),
             HitTarget::SettingsRamStep(1),
             HitTarget::SettingsToggleRestore,
+            HitTarget::SettingsToggleFinishSound,
             HitTarget::SettingsFontStep(-1),
             HitTarget::SettingsFontStep(1),
             HitTarget::SettingsScrollSpeedStep(-1),

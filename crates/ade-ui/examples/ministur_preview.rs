@@ -46,6 +46,18 @@ fn main() {
         });
     }
     if !has("nocomposer") { d.composer_text = Some("yazıyorum ".into()); }
+    if has("select") {
+        d.composer_text = Some("merhaba dünya, bunu seçip siliyorum".into());
+        d.composer_cursor = Some(15);
+        d.composer_selection = Some((8, 15));
+    }
+    if has("child") {
+        for sess in &state.sessions {
+            if let Some(child) = sess.children.first() {
+                state.motion.child_enter.insert(ade_ui::child_row_key(&sess.id, child), 0.5);
+            }
+        }
+    }
     state.content = MainContent::Ministur(d);
     let theme = Theme::for_color_theme(ColorTheme::Nane);
     let mut painter = CpuPainter::new(w as u32, h as u32, 1.0, &root);

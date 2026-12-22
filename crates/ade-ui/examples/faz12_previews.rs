@@ -53,6 +53,8 @@ fn empty_ministur_state(theme: ColorTheme, agent: AgentKind, with_mascot: bool) 
         blocks: Vec::new(),
         placeholder: placeholder.into(),
         composer_text: None,
+        composer_cursor: None,
+        composer_selection: None,
         attachments: Vec::new(),
         chips: Vec::new(),
         send_label: "Gönder".into(),

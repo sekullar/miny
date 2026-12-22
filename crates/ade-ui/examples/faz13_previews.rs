@@ -412,6 +412,7 @@ fn main() {
             can_decrease_scroll_speed: true,
             can_increase_scroll_speed: true,
             tools_installed: [true; 3],
+            finish_sound: true,
         });
         render_state_png(
             &root,

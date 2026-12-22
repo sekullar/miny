@@ -4,6 +4,7 @@ mod folder_path;
 mod folder_picker;
 mod ministur_parse;
 mod model;
+mod sound;
 mod transcript_ministur;
 mod updater;
 mod usage_bridge;
@@ -33,6 +34,9 @@ use ade_ui::{
     theme::{TERMINAL_CELL_WIDTH, TERMINAL_LINE_HEIGHT, Theme},
 };
 use ade_usage::{AgyFetchError, AgyQuotaSnapshot, LocalUsageTracker, USAGE_POLL_INTERVAL};
+
+/// Slow status poll while the window is hidden and a Claude session is busy (finish sound).
+const HIDDEN_FINISH_POLL_INTERVAL: Duration = Duration::from_secs(3);
 use model::{
     AppEvent, AppKey, AppModel, DamageKind, Effects, KeyMods, TerminalView, apply_damage,
     should_sample_sessions,
@@ -1458,6 +1462,10 @@ impl ApplicationHandler<Wake> for App {
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         self.model.finish_drop_batch();
         let now = Instant::now();
+        let _ = self.model.tick_finish_watch_if_due(now);
+        if self.model.take_sound_request() {
+            sound::play_finished();
+        }
         let dt = now
             .saturating_duration_since(self.last_motion_tick)
             .as_secs_f32()
@@ -1529,6 +1537,15 @@ impl ApplicationHandler<Wake> for App {
         if window_visible && now.duration_since(self.last_usage_poll) >= USAGE_POLL_INTERVAL {
             self.poll_local_usage(el);
         }
+        let hidden_finish_poll = !window_visible && self.model.needs_hidden_finish_poll();
+        if hidden_finish_poll
+            && now.duration_since(self.last_usage_poll) >= HIDDEN_FINISH_POLL_INTERVAL
+        {
+            self.poll_local_usage(el);
+            if self.model.take_sound_request() {
+                sound::play_finished();
+            }
+        }
         let _ = self
             .state_saver
             .flush_if_due(self.model.state_revision, now, || {
@@ -1559,6 +1576,13 @@ impl ApplicationHandler<Wake> for App {
         if caret_blinking {
             let caret_due = now + ade_ui::primitives::caret_blink_next_change();
             next_background_due = Some(next_background_due.map_or(caret_due, |d| d.min(caret_due)));
+        }
+        if hidden_finish_poll {
+            let poll_due = self.last_usage_poll + HIDDEN_FINISH_POLL_INTERVAL;
+            next_background_due = Some(next_background_due.map_or(poll_due, |d| d.min(poll_due)));
+        }
+        if let Some(finish_due) = self.model.finish_watch_next_due() {
+            next_background_due = Some(next_background_due.map_or(finish_due, |d| d.min(finish_due)));
         }
         if window_visible && self.model.is_animating() {
             let anim_due = now + Duration::from_millis(ANIMATION_FRAME_INTERVAL_MS);
@@ -2348,6 +2372,7 @@ fn run_headless_tab_switch_benchmark(label: &str) -> Result<(), String> {
             can_decrease_scroll_speed: true,
             can_increase_scroll_speed: true,
             tools_installed: [true; 3],
+            finish_sound: true,
         });
         model.sync_motion_layout(&layout);
         let mut modal_ms = Vec::new();

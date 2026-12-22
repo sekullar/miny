@@ -214,6 +214,8 @@ pub struct AppSettings {
     pub claude_probe_without_message: bool,
     /// (11) Quota strip & popover display mode: Used (`%42 kullanıldı`, default) or Remaining (`%58 kalan`).
     pub quota_display_mode: PersistedQuotaDisplayMode,
+    /// (12) Play a short system sound when an agent session finishes its work (default: on).
+    pub finish_sound: bool,
 }
 
 impl Default for AppSettings {
@@ -230,6 +232,7 @@ impl Default for AppSettings {
             scroll_speed_pct: 100,
             claude_probe_without_message: true,
             quota_display_mode: PersistedQuotaDisplayMode::Used,
+            finish_sound: true,
         }
     }
 }
@@ -702,6 +705,10 @@ pub fn serialize_state(state: &AppState) -> String {
         st.ministur_mascots
     ));
     out.push_str(&format!(
+        "    \"finish_sound\": {},\n",
+        st.finish_sound
+    ));
+    out.push_str(&format!(
         "    \"scroll_speed_pct\": {},\n",
         snap_scroll_speed_pct(st.scroll_speed_pct)
     ));
@@ -1087,6 +1094,12 @@ pub fn deserialize_state(input: &str) -> Result<AppState, StateError> {
                     Some("agy_auto_refresh_on_startup") => {
                         if let Some(b) = ssc.read_bool_or_skip(2)? {
                             settings.agy_auto_refresh_on_startup = b;
+                        }
+                        Ok(true)
+                    }
+                    Some("finish_sound") => {
+                        if let Some(b) = ssc.read_bool_or_skip(2)? {
+                            settings.finish_sound = b;
                         }
                         Ok(true)
                     }

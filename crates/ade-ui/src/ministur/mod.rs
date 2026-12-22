@@ -11,7 +11,7 @@ use ade_core::{
 use crate::hit::HitTarget;
 use crate::layout::{TextMeasure, measure_width};
 use crate::mascots::{
-    MASCOT_STAGE_H, MascotPose, compute_mascot_hit_rect, compute_mascot_stage_rect,
+    MascotPose, compute_mascot_hit_rect, compute_mascot_stage_rect,
     draw_mascot_roaming_stage,
 };
 use crate::motion::{InteractiveMotion, UiMotionState, lerp_rgba};
@@ -33,24 +33,35 @@ use self::blocks::draw_block;
 use self::cards::compute_approval_button_rects;
 use self::measure::{
     measure_block_height, measure_session_strip_height, measure_tool_row_height,
-    wrap_composer_lines,
+    wrap_composer_ranges,
 };
 
-pub const MINISTUR_INPUT_HEIGHT: f32 = 106.0;
+/// Height of the composer card with one line of text (it grows by one line height per extra line).
+pub const MINISTUR_INPUT_HEIGHT: f32 = 84.0;
 const MINISTUR_COMPOSER_LINE_H: f32 = 22.0;
 const MINISTUR_COMPOSER_MAX_VISIBLE_LINES: usize = 5;
 const MINISTUR_ATTACHMENT_ROW_H: f32 = 34.0;
 const STREAM_MAX_W: f32 = 860.0;
 
-/// Compute dynamic composer height so multi-line Ministür input grows cleanly up to 5 visible lines
-/// and adds clean headroom for attached image/file chips when present.
+/// Compute dynamic composer height: one line of text fits a compact card, and it grows cleanly
+/// (explicit newlines and an estimate of soft wrapping) up to 5 visible lines. Adds headroom for
+/// attached image/file chips when present.
 pub fn ministur_input_height(data: &MinisturData) -> f32 {
-    let explicit_lines = data
-        .composer_text
-        .as_deref()
-        .map_or(1, |t| t.split('\n').count())
-        .clamp(1, MINISTUR_COMPOSER_MAX_VISIBLE_LINES);
-    let extra_lines = explicit_lines.saturating_sub(2) as f32;
+    let lines = data.composer_text.as_deref().map_or(1, |t| {
+        let explicit = t.split('\n').count();
+        let wrapped = wrap_composer_ranges(
+            &mut crate::layout::ApproxMeasure,
+            t,
+            (STREAM_MAX_W - 28.0).max(80.0),
+            FONT_MINISTUR_BODY,
+            FontFamily::Ui,
+            Weight::Regular,
+        )
+        .len();
+        explicit.max(wrapped)
+    });
+    let lines = lines.clamp(1, MINISTUR_COMPOSER_MAX_VISIBLE_LINES);
+    let extra_lines = lines.saturating_sub(1) as f32;
     let attach_h = if data.attachments.is_empty() {
         0.0
     } else {
@@ -135,16 +146,13 @@ fn compute_stream_layout<M: TextMeasure>(
     align_left_override: Option<f32>,
 ) -> (f32, f32, f32, Rect, Vec<f32>, f32, f32, f32) {
     let (col_x, col_w) = compute_column(content_rect, align_left_override);
-    let stage_reserve = if data.mascot_agent.is_some() {
-        MASCOT_STAGE_H.min((content_rect.h * 0.25).max(40.0)) + 4.0
-    } else {
-        0.0
-    };
+    // The mascot stands on the composer's top edge and reserves no stream space.
+    let stage_reserve = 0.0_f32;
     let usable_h = (content_rect.h - stage_reserve).max(48.0);
     let strip_h = measure_session_strip_height(
         measurer,
         col_w,
-        data.session_meta.as_deref(),
+        None, // the header already shows folder and session name
         &data.notices,
     );
     let stream_rect = Rect::new(
@@ -365,11 +373,7 @@ pub fn draw_ministur_view_animated_with_scroll(
 
     if let Some(empty) = data.empty_state.as_ref().filter(|_| showing_empty) {
         // Reserve bottom promenade strip when mascot is enabled so welcome never overlaps roaming mascot
-        let stage_reserve = if data.mascot_agent.is_some() {
-            MASCOT_STAGE_H.min((content_rect.h * 0.25).max(40.0)) + 4.0
-        } else {
-            0.0
-        };
+        let stage_reserve = 0.0_f32;
         let welcome_bounds = Rect::new(
             content_rect.x,
             content_rect.y,
@@ -395,7 +399,7 @@ pub fn draw_ministur_view_animated_with_scroll(
             col_x,
             content_rect.y,
             col_w,
-            data.session_meta.as_deref(),
+            None,
             &data.notices,
         );
 
@@ -896,9 +900,9 @@ fn draw_ministur_composer(
     let text_w = (in_rect.w - 28.0).max(80.0);
     let max_visible_lines = ((in_rect.h - 56.0 - attach_offset) / MINISTUR_COMPOSER_LINE_H)
         .floor()
-        .max(2.0) as usize;
+        .max(1.0) as usize;
     if let Some(typed) = data.composer_text.as_deref() {
-        let lines = wrap_composer_lines(
+        let lines = wrap_composer_ranges(
             painter,
             typed,
             text_w,
@@ -906,10 +910,42 @@ fn draw_ministur_composer(
             FontFamily::Ui,
             Weight::Regular,
         );
-        let visible_start = lines.len().saturating_sub(max_visible_lines);
-        let visible_slice = &lines[visible_start..];
+        let cursor = data.composer_cursor.unwrap_or(typed.len()).min(typed.len());
+        // Caret line: the last line starting at or before the caret.
+        let caret_line = lines
+            .iter()
+            .rposition(|(_, start)| *start <= cursor)
+            .unwrap_or(0);
+        // Bottom-anchored window, scrolled up when the caret sits above it.
+        let mut visible_start = lines.len().saturating_sub(max_visible_lines);
+        visible_start = visible_start.min(caret_line);
+        let visible_end = (visible_start + max_visible_lines).min(lines.len());
+        let sel = data
+            .composer_selection
+            .filter(|(s, e)| s < e)
+            .map(|(s, e)| (s.min(typed.len()), e.min(typed.len())));
         let mut ty = in_rect.y + 10.0 + attach_offset;
-        for (idx, line) in visible_slice.iter().enumerate() {
+        for (idx, (line, start)) in lines[visible_start..visible_end].iter().enumerate() {
+            let line_idx = visible_start + idx;
+            let end = start + line.len();
+            if let Some((s, e)) = sel
+                && s < end.max(start + 1)
+                && e > *start
+            {
+                let lo = s.max(*start) - start;
+                let hi = e.min(end) - start;
+                let x0 = measure_width(painter, &line[..lo], FONT_MINISTUR_BODY, FontFamily::Ui, Weight::Regular);
+                let mut x1 = measure_width(painter, &line[..hi], FONT_MINISTUR_BODY, FontFamily::Ui, Weight::Regular);
+                if e > end && line_idx + 1 < lines.len() || line.is_empty() {
+                    x1 += 6.0; // selected line break
+                }
+                fill_rect(
+                    dl,
+                    Rect::new(in_rect.x + 14.0 + x0, ty + 1.0, (x1 - x0).max(2.0), MINISTUR_COMPOSER_LINE_H - 2.0),
+                    c.accent_nane_zemin_arti,
+                    3.0,
+                );
+            }
             if !line.is_empty() {
                 draw_text_centered(
                     dl,
@@ -926,18 +962,14 @@ fn draw_ministur_composer(
                     Some(text_w),
                 );
             }
-            if idx + 1 == visible_slice.len() && crate::primitives::caret_blink_on() {
-                let lw = if line.is_empty() {
+            if line_idx == caret_line && crate::primitives::caret_blink_on() {
+                let col = cursor.saturating_sub(*start).min(line.len());
+                let col = (0..=col).rev().find(|&i| line.is_char_boundary(i)).unwrap_or(0);
+                let lw = if col == 0 {
                     0.0
                 } else {
-                    measure_width(
-                        painter,
-                        line,
-                        FONT_MINISTUR_BODY,
-                        FontFamily::Ui,
-                        Weight::Regular,
-                    )
-                    .min(text_w - 2.0)
+                    measure_width(painter, &line[..col], FONT_MINISTUR_BODY, FontFamily::Ui, Weight::Regular)
+                        .min(text_w - 2.0)
                 };
                 fill_rect(
                     dl,

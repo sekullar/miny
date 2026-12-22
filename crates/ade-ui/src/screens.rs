@@ -307,6 +307,8 @@ pub fn build_ministur_synthetic(painter: &mut CpuPainter, theme: &Theme) -> Buil
         ],
         placeholder: "Sentetik ileti…".into(),
         composer_text: None,
+        composer_cursor: None,
+        composer_selection: None,
         attachments: Vec::new(),
         chips: vec![("Dosya".into(), false)],
         send_label: "Gönder".into(),

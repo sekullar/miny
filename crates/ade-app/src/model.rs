@@ -376,6 +376,30 @@ enum UpdatePhase {
 }
 
 /// Per-session transcript reader state (in memory only).
+/// Output-burst tracker used to notice that Codex / agy finished a long piece of work
+/// (those CLIs expose no busy/idle hook): at least `FINISH_MIN_BURST` of continuous output
+/// followed by `FINISH_QUIET` of silence.
+/// Per Claude session: when to look at the transcript for the AI-generated title again.
+struct TitleCheck {
+    next_check: Instant,
+    path: Option<std::path::PathBuf>,
+    next_resolve: Instant,
+}
+
+const TITLE_CHECK_EVERY: Duration = Duration::from_secs(20);
+const TITLE_RESOLVE_EVERY: Duration = Duration::from_secs(60);
+
+struct FinishWatch {
+    last_count: usize,
+    last_change: Instant,
+    burst_start: Option<Instant>,
+}
+
+const FINISH_QUIET: Duration = Duration::from_secs(4);
+const FINISH_MIN_BURST: Duration = Duration::from_secs(8);
+const FINISH_BURST_GAP: Duration = Duration::from_secs(2);
+const FINISH_SOUND_MIN_GAP: Duration = Duration::from_millis(1500);
+
 struct TranscriptSlot {
     tail: Option<ade_transcript::TranscriptTail>,
     next_resolve: Instant,
@@ -717,6 +741,12 @@ pub struct AppModel {
     mascot_last_mood: MascotMood,
     /// Per-session live terminal output / working liveness tracking (prevents stale "Düşünüyor…").
     session_activity: HashMap<SessionId, SessionActivity>,
+    finish_watch: HashMap<SessionId, FinishWatch>,
+    title_checks: HashMap<SessionId, TitleCheck>,
+    prev_session_status: HashMap<String, SessionStatus>,
+    sound_request: bool,
+    last_sound_at: Option<Instant>,
+    claude_busy: bool,
     /// Per-session staged Ministür / paste+CR submissions (bracketed paste -> delay -> separate `\r`).
     pending_submits: HashMap<SessionId, PendingSubmit>,
     /// Timestamp of the last bracketed paste per session (prevents immediate Code-view Enter merging).
@@ -827,6 +857,12 @@ impl AppModel {
             last_mascot_dirty_rect: None,
             mascot_last_mood: MascotMood::Idle,
             session_activity: HashMap::new(),
+            finish_watch: HashMap::new(),
+            title_checks: HashMap::new(),
+            prev_session_status: HashMap::new(),
+            sound_request: false,
+            last_sound_at: None,
+            claude_busy: false,
             pending_submits: HashMap::new(),
             last_paste_at: HashMap::new(),
             submit_cr_delay: MINISTUR_SUBMIT_CR_DELAY,
@@ -1024,6 +1060,150 @@ impl AppModel {
                 }
             }
         }
+    }
+
+    /// Use Claude's own conversation title (`ai-title` record in the transcript) as the session
+    /// name instead of the folder name. Only that one field is read, at most every 20 s per
+    /// session, and nothing else from the transcript is kept. Returns whether a title changed.
+    fn refresh_claude_titles(&mut self, now: Instant) -> bool {
+        if std::env::var_os("MINY_NO_TRANSCRIPT").is_some() {
+            return false;
+        }
+        let Some(home) = ade_transcript::claude_home() else {
+            return false;
+        };
+        let targets: Vec<(SessionId, Option<u32>)> = self
+            .manager
+            .sessions()
+            .iter()
+            .filter(|s| {
+                s.info.agent == ProcessAgent::Claude
+                    && matches!(s.info.state, SessionState::Running | SessionState::ClosedTab)
+            })
+            .map(|s| (s.info.id, s.root_pid()))
+            .collect();
+        self.title_checks.retain(|id, _| targets.iter().any(|(t, _)| t == id));
+        let mut changed = false;
+        for (id, root_pid) in targets {
+            let check = self.title_checks.entry(id).or_insert(TitleCheck {
+                next_check: now,
+                path: None,
+                next_resolve: now,
+            });
+            if now < check.next_check {
+                continue;
+            }
+            check.next_check = now + TITLE_CHECK_EVERY;
+            if check.path.is_none() || now >= check.next_resolve {
+                check.next_resolve = now + TITLE_RESOLVE_EVERY;
+                check.path = root_pid.and_then(|root| {
+                    let mut pids = vec![root];
+                    pids.extend(ade_sessions::descendant_pids(root));
+                    ade_transcript::find_claude_session(&home, &pids)
+                        .and_then(|r| ade_transcript::find_claude_transcript(&home, &r))
+                });
+            }
+            let Some(path) = check.path.clone() else {
+                continue;
+            };
+            if let Some(title) = ade_transcript::read_ai_title(&path)
+                && let Some(session) = self.manager.session_mut(id)
+                && session.info.title != title
+            {
+                session.info.title = title;
+                changed = true;
+            }
+        }
+        if changed {
+            self.mark_state_dirty();
+        }
+        changed
+    }
+
+    /// Ask the shell to play the "session finished" sound (debounced, respects the setting).
+    fn request_finish_sound(&mut self, now: Instant) {
+        if !self.settings.finish_sound {
+            return;
+        }
+        if self
+            .last_sound_at
+            .is_some_and(|t| now.saturating_duration_since(t) < FINISH_SOUND_MIN_GAP)
+        {
+            return;
+        }
+        self.last_sound_at = Some(now);
+        self.sound_request = true;
+    }
+
+    /// While the window is hidden a busy Claude session still needs a slow status poll so the
+    /// finish sound can play (Codex / agy are covered by terminal output events).
+    pub fn needs_hidden_finish_poll(&self) -> bool {
+        self.settings.finish_sound && self.claude_busy
+    }
+
+    /// `true` once per requested sound; the platform shell plays it (keeps the model test-safe).
+    pub fn take_sound_request(&mut self) -> bool {
+        std::mem::take(&mut self.sound_request)
+    }
+
+    /// Track terminal output bursts of Codex / agy sessions (cheap: a few counter reads).
+    fn note_terminal_activity(&mut self, now: Instant) {
+        let counts: Vec<(SessionId, usize)> = self
+            .manager
+            .sessions()
+            .iter()
+            .filter(|s| {
+                matches!(s.info.agent, ProcessAgent::Codex | ProcessAgent::Agy)
+                    && s.info.state == SessionState::Running
+            })
+            .filter_map(|s| Some((s.info.id, s.terminal()?.wake_count())))
+            .collect();
+        let live: Vec<SessionId> = counts.iter().map(|(id, _)| *id).collect();
+        self.finish_watch.retain(|id, _| live.contains(id));
+        for (id, count) in counts {
+            let w = self.finish_watch.entry(id).or_insert(FinishWatch {
+                last_count: count,
+                last_change: now,
+                burst_start: None,
+            });
+            if count != w.last_count {
+                if w.burst_start.is_none()
+                    || now.saturating_duration_since(w.last_change) > FINISH_BURST_GAP
+                {
+                    w.burst_start = Some(now);
+                }
+                w.last_count = count;
+                w.last_change = now;
+            }
+        }
+    }
+
+    /// Fire the finish sound for a Codex / agy burst that went quiet. Returns whether it fired.
+    pub fn tick_finish_watch_if_due(&mut self, now: Instant) -> bool {
+        let mut fired = false;
+        for w in self.finish_watch.values_mut() {
+            if let Some(start) = w.burst_start
+                && now.saturating_duration_since(w.last_change) >= FINISH_QUIET
+            {
+                if w.last_change.saturating_duration_since(start) >= FINISH_MIN_BURST {
+                    fired = true;
+                }
+                w.burst_start = None;
+            }
+        }
+        if fired {
+            self.request_finish_sound(now);
+        }
+        fired
+    }
+
+    /// Next deadline at which a quiet-after-burst check is needed (`None` at rest: zero idle CPU).
+    pub fn finish_watch_next_due(&self) -> Option<Instant> {
+        self.finish_watch
+            .values()
+            .filter(|w| w.burst_start.is_some())
+            .map(|w| w.last_change + FINISH_QUIET)
+            .min()
     }
 
     fn activity_now(&self) -> Instant {
@@ -1350,6 +1530,7 @@ impl AppModel {
             can_decrease_scroll_speed: self.settings.scroll_speed_pct > min_scroll,
             can_increase_scroll_speed: self.settings.scroll_speed_pct < max_scroll,
             tools_installed: tool_installed_flags(),
+            finish_sound: self.settings.finish_sound,
         }
     }
 
@@ -2610,6 +2791,29 @@ impl AppModel {
             .map(|s| s.info.id)
             .collect();
 
+        // Claude (and any exited session) finished its work: Running -> Idle / Finished.
+        let sound_now = self.activity_now();
+        let mut finished_now = false;
+        let mut next_status: HashMap<String, SessionStatus> = HashMap::with_capacity(entries.len());
+        for e in &entries {
+            if let Some(prev) = self.prev_session_status.get(&e.id)
+                && *prev == SessionStatus::Running
+                && matches!(e.status, SessionStatus::Idle | SessionStatus::Finished)
+                && e.agent != AgentKind::Shell
+            {
+                finished_now = true;
+            }
+            if e.agent != AgentKind::Shell {
+                next_status.insert(e.id.clone(), e.status);
+            }
+        }
+        self.claude_busy = entries
+            .iter()
+            .any(|e| e.agent == AgentKind::Claude && e.status == SessionStatus::Running);
+        self.prev_session_status = next_status;
+        if finished_now {
+            self.request_finish_sound(sound_now);
+        }
         self.ui.sessions = entries;
         self.ui.open_tabs = open_tabs;
         self.ui.active_session = self.active_session.map(SessionId::as_ui_id);
@@ -2829,6 +3033,8 @@ impl AppModel {
                     }
                     if !self.ministur_input.is_empty() {
                         data.composer_text = Some(self.ministur_input.clone());
+                        data.composer_cursor = Some(self.ministur_cursor.min(self.ministur_input.len()));
+                        data.composer_selection = self.ministur_selection_range();
                     }
                     data.attachments = self.ministur_attachments.clone();
                     if matches!(
@@ -3239,6 +3445,7 @@ impl AppModel {
             },
             AppEvent::TerminalWake => {
                 let now_act = self.activity_now();
+                self.note_terminal_activity(now_act);
                 let submit_flushed = self.tick_ministur_submit_if_due(now_act);
                 let had_scroll_chip = self.ui.terminal_scroll_offset > 0;
                 if let Some(id) = self.active_session {
@@ -3320,6 +3527,7 @@ impl AppModel {
                 if !self.manager.has_live_processes() {
                     return Effects::damage(DamageKind::None);
                 }
+                let titles_changed = self.refresh_claude_titles(self.activity_now());
                 let before_app = self.ui.app_ram_bytes;
                 let before_total = self.ui.total_ram_bytes;
                 let snap = self.manager.sample_ram();
@@ -3327,6 +3535,7 @@ impl AppModel {
                 self.ui.app_ram_bytes = snap.app_ram_bytes;
                 let ui_changed = self.sync_ui();
                 let changed = snap.changed
+                    || titles_changed
                     || ui_changed
                     || before_app != self.ui.app_ram_bytes
                     || before_total != self.ui.total_ram_bytes;
@@ -5049,6 +5258,17 @@ impl AppModel {
                 }
                 Effects::damage(DamageKind::Chrome)
             }
+            HitTarget::SettingsToggleFinishSound => {
+                self.settings.finish_sound = !self.settings.finish_sound;
+                if self.settings.finish_sound {
+                    // Preview the sound when it is switched on.
+                    self.last_sound_at = None;
+                    self.request_finish_sound(Instant::now());
+                }
+                self.mark_state_dirty();
+                self.refresh_open_settings_panel();
+                Effects::damage(DamageKind::Chrome)
+            }
             HitTarget::SettingsToggleMascots => {
                 self.settings.ministur_mascots = !self.settings.ministur_mascots;
                 self.mascot_phase = 0;
@@ -5169,7 +5389,26 @@ impl AppModel {
                 }
                 if matches!(&key, AppKey::Char(c) if c.eq_ignore_ascii_case("a")) && !mods.shift {
                     self.ministur_select_all();
+                    self.sync_ui();
                     return Effects::damage(DamageKind::Chrome);
+                }
+                if !mods.shift {
+                    let kill = if matches!(&key, AppKey::Char(c) if c.eq_ignore_ascii_case("u")) {
+                        Some(self.ministur_kill_line(false))
+                    } else if matches!(&key, AppKey::Char(c) if c.eq_ignore_ascii_case("k")) {
+                        Some(self.ministur_kill_line(true))
+                    } else if matches!(&key, AppKey::Char(c) if c.eq_ignore_ascii_case("w")) {
+                        Some(self.ministur_delete_prev_word())
+                    } else {
+                        None
+                    };
+                    if let Some(changed) = kill {
+                        if changed {
+                            self.sync_ui();
+                            return Effects::damage(DamageKind::Chrome);
+                        }
+                        return Effects::damage(DamageKind::None);
+                    }
                 }
                 if matches!(&key, AppKey::Char(c) if c.eq_ignore_ascii_case("z")) && !mods.shift {
                     if self.ministur_undo_last() {
@@ -5240,18 +5479,40 @@ impl AppModel {
                 }
                 AppKey::Left if !mods.alt => {
                     self.ministur_move_left(mods.ctrl, mods.shift);
+                    self.sync_ui();
                     return Effects::damage(DamageKind::Chrome);
                 }
                 AppKey::Right if !mods.alt => {
                     self.ministur_move_right(mods.ctrl, mods.shift);
+                    self.sync_ui();
+                    return Effects::damage(DamageKind::Chrome);
+                }
+                AppKey::Up if !mods.alt && !self.ministur_input.is_empty() => {
+                    if mods.ctrl {
+                        self.ministur_set_cursor(0, mods.shift);
+                    } else {
+                        self.ministur_move_vertical(false, mods.shift);
+                    }
+                    self.sync_ui();
+                    return Effects::damage(DamageKind::Chrome);
+                }
+                AppKey::Down if !mods.alt && !self.ministur_input.is_empty() => {
+                    if mods.ctrl {
+                        self.ministur_set_cursor(usize::MAX, mods.shift);
+                    } else {
+                        self.ministur_move_vertical(true, mods.shift);
+                    }
+                    self.sync_ui();
                     return Effects::damage(DamageKind::Chrome);
                 }
                 AppKey::Home if !mods.ctrl && !mods.alt => {
                     self.ministur_move_line_home(mods.shift);
+                    self.sync_ui();
                     return Effects::damage(DamageKind::Chrome);
                 }
                 AppKey::End if !mods.ctrl && !mods.alt => {
                     self.ministur_move_line_end(mods.shift);
+                    self.sync_ui();
                     return Effects::damage(DamageKind::Chrome);
                 }
                 AppKey::Space if !mods.ctrl && !mods.alt => {
@@ -5971,6 +6232,83 @@ impl AppModel {
         }
     }
 
+    /// Move the caret to `target`, optionally extending the selection.
+    fn ministur_set_cursor(&mut self, target: usize, extend_selection: bool) {
+        self.ministur_clamp_cursor();
+        if extend_selection {
+            if self.ministur_selection_anchor.is_none() {
+                self.ministur_selection_anchor = Some(self.ministur_cursor);
+            }
+        } else {
+            self.ministur_selection_anchor = None;
+        }
+        self.ministur_cursor = target.min(self.ministur_input.len());
+        while self.ministur_cursor > 0 && !self.ministur_input.is_char_boundary(self.ministur_cursor) {
+            self.ministur_cursor -= 1;
+        }
+        if self.ministur_selection_anchor == Some(self.ministur_cursor) {
+            self.ministur_selection_anchor = None;
+        }
+    }
+
+    /// Up / Down between the composer's logical (newline separated) lines, keeping the column.
+    /// On the first line Up goes to the very start, on the last line Down goes to the very end.
+    fn ministur_move_vertical(&mut self, down: bool, extend_selection: bool) {
+        self.ministur_clamp_cursor();
+        let text = &self.ministur_input;
+        let line_start = text[..self.ministur_cursor].rfind('\n').map_or(0, |i| i + 1);
+        let col = text[line_start..self.ministur_cursor].chars().count();
+        let target = if down {
+            match text[self.ministur_cursor..].find('\n') {
+                None => text.len(),
+                Some(rel) => {
+                    let next_start = self.ministur_cursor + rel + 1;
+                    let next_end = text[next_start..].find('\n').map_or(text.len(), |r| next_start + r);
+                    text[next_start..next_end]
+                        .char_indices()
+                        .nth(col)
+                        .map_or(next_end, |(i, _)| next_start + i)
+                }
+            }
+        } else if line_start == 0 {
+            0
+        } else {
+            let prev_end = line_start - 1;
+            let prev_start = text[..prev_end].rfind('\n').map_or(0, |i| i + 1);
+            text[prev_start..prev_end]
+                .char_indices()
+                .nth(col)
+                .map_or(prev_end, |(i, _)| prev_start + i)
+        };
+        self.ministur_set_cursor(target, extend_selection);
+    }
+
+    /// Ctrl+U / Ctrl+K: delete from the caret back to the line start / forward to the line end.
+    fn ministur_kill_line(&mut self, to_end: bool) -> bool {
+        self.ministur_clamp_cursor();
+        if self.ministur_selection_range().is_some() {
+            return self.ministur_backspace();
+        }
+        let text = &self.ministur_input;
+        let (start, end) = if to_end {
+            let line_end = text[self.ministur_cursor..]
+                .find('\n')
+                .map_or(text.len(), |rel| self.ministur_cursor + rel);
+            // At the end of a line Ctrl+K joins with the next line.
+            (self.ministur_cursor, if line_end == self.ministur_cursor { (line_end + 1).min(text.len()) } else { line_end })
+        } else {
+            (text[..self.ministur_cursor].rfind('\n').map_or(0, |i| i + 1), self.ministur_cursor)
+        };
+        if start >= end {
+            return false;
+        }
+        self.ministur_push_undo();
+        self.ministur_input.drain(start..end);
+        self.ministur_cursor = start;
+        self.ministur_selection_anchor = None;
+        true
+    }
+
     fn ministur_select_all(&mut self) {
         if self.ministur_input.is_empty() {
             self.ministur_cursor = 0;
@@ -6090,6 +6428,85 @@ mod tests {
     use std::sync::Mutex;
 
     static MODEL_PTY_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn ministur_composer_vertical_navigation_kill_line_and_cursor_data() {
+        let mut model = AppModel::new(Arc::new(|| {}));
+        model.ministur_input = "abc\ndefgh\nij".into();
+        model.ministur_cursor = 6; // "de|fgh"
+        model.ministur_move_vertical(false, false);
+        assert_eq!(model.ministur_cursor, 2, "Up keeps the column (ab|c)");
+        model.ministur_move_vertical(false, false);
+        assert_eq!(model.ministur_cursor, 0, "Up on the first line goes to the start");
+        model.ministur_move_vertical(true, false);
+        assert_eq!(model.ministur_cursor, 4, "Down keeps column 0 on the next line");
+        model.ministur_move_vertical(true, false);
+        model.ministur_move_vertical(true, false);
+        assert_eq!(model.ministur_cursor, model.ministur_input.len(), "Down on the last line goes to the end");
+        model.ministur_set_cursor(0, true);
+        assert_eq!(model.ministur_selection_range(), Some((0, 12)));
+        model.ministur_set_cursor(8, false);
+        assert!(model.ministur_selection_range().is_none());
+        assert!(model.ministur_kill_line(false));
+        assert_eq!(model.ministur_input, "abc\nh\nij");
+        assert!(model.ministur_kill_line(true));
+        assert_eq!(model.ministur_input, "abc\n\nij");
+    }
+
+    #[test]
+    fn finish_sound_respects_setting_debounce_and_output_bursts() {
+        let mut model = AppModel::new(Arc::new(|| {}));
+        let now = Instant::now();
+        model.request_finish_sound(now);
+        assert!(model.take_sound_request());
+        assert!(!model.take_sound_request(), "one request, one sound");
+        model.request_finish_sound(now + Duration::from_millis(500));
+        assert!(!model.take_sound_request(), "debounced");
+        model.request_finish_sound(now + Duration::from_secs(3));
+        assert!(model.take_sound_request());
+        model.settings.finish_sound = false;
+        model.request_finish_sound(now + Duration::from_secs(30));
+        assert!(!model.take_sound_request(), "muted by the setting");
+        model.settings.finish_sound = true;
+
+        // Codex / agy: a long burst of output followed by silence counts as "finished".
+        let t0 = now + Duration::from_secs(60);
+        model.finish_watch.insert(
+            SessionId(1),
+            FinishWatch {
+                last_count: 5,
+                last_change: t0 - Duration::from_secs(5),
+                burst_start: Some(t0 - Duration::from_secs(25)),
+            },
+        );
+        assert!(model.finish_watch_next_due().is_some());
+        assert!(model.tick_finish_watch_if_due(t0));
+        assert!(model.take_sound_request());
+        assert!(model.finish_watch_next_due().is_none(), "idle again: no timer");
+        // A short burst (e.g. typing echo) stays silent.
+        model.finish_watch.insert(
+            SessionId(2),
+            FinishWatch {
+                last_count: 9,
+                last_change: t0 - Duration::from_secs(5),
+                burst_start: Some(t0 - Duration::from_secs(6)),
+            },
+        );
+        assert!(!model.tick_finish_watch_if_due(t0 + Duration::from_secs(10)));
+        assert!(!model.take_sound_request());
+    }
+
+    #[test]
+    fn finish_sound_toggle_persists_and_previews() {
+        let mut model = AppModel::new(Arc::new(|| {}));
+        assert!(model.settings.finish_sound, "on by default");
+        let _ = model.reduce_hit(HitTarget::SettingsToggleFinishSound, (0.0, 0.0));
+        assert!(!model.settings.finish_sound);
+        assert!(!model.take_sound_request());
+        let _ = model.reduce_hit(HitTarget::SettingsToggleFinishSound, (0.0, 0.0));
+        assert!(model.settings.finish_sound);
+        assert!(model.take_sound_request(), "switching on previews the sound");
+    }
 
     #[test]
     fn tool_script_installs_when_missing_and_signs_in_when_found() {
