@@ -1128,6 +1128,17 @@ impl AppModel {
             let Some(path) = check.path.clone() else {
                 continue;
             };
+            // Follow the conversation id (it changes when Claude forks a resumed conversation).
+            let conversation = path
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .map(str::to_owned);
+            if let Some(cid) = conversation
+                && self.manager.resume_id(id) != Some(cid.as_str())
+            {
+                self.manager.set_resume_id(id, Some(cid));
+                changed = true;
+            }
             if let Some(title) = ade_transcript::read_ai_title(&path)
                 && let Some(session) = self.manager.session_mut(id)
                 && session.info.title != title
@@ -1326,15 +1337,31 @@ impl AppModel {
         self.state_revision = self.state_revision.wrapping_add(1);
     }
 
-    fn remember_recent(&mut self, agent: ProcessAgent, cwd: &std::path::Path, title: &str) {
+    fn remember_recent(
+        &mut self,
+        agent: ProcessAgent,
+        cwd: &std::path::Path,
+        title: &str,
+        resume_id: Option<String>,
+    ) {
         let persisted_agent = to_persisted_agent(agent);
         let cwd = cwd.to_string_lossy().into_owned();
-        if self
-            .recent_sessions
-            .iter()
-            .any(|item| item.agent == persisted_agent && item.cwd == cwd && item.title == title)
-        {
-            return;
+        let resume_id = resume_id.filter(|r| ade_sessions::is_valid_resume_id(r));
+        match &resume_id {
+            // The same conversation closed again: keep a single, freshest entry.
+            Some(id) => self
+                .recent_sessions
+                .retain(|item| !(item.agent == persisted_agent && item.resume_id.as_deref() == Some(id))),
+            None => {
+                if self.recent_sessions.iter().any(|item| {
+                    item.agent == persisted_agent
+                        && item.cwd == cwd
+                        && item.title == title
+                        && item.resume_id.is_none()
+                }) {
+                    return;
+                }
+            }
         }
         self.recent_sessions.insert(
             0,
@@ -1343,10 +1370,43 @@ impl AppModel {
                 cwd,
                 title: title.to_owned(),
                 closed_at: now_epoch_secs().max(0) as u64,
+                resume_id,
             },
         );
         self.recent_sessions.truncate(8);
         self.mark_state_dirty();
+    }
+
+    /// Resolve the conversation a live Claude process is in right now (read-only: only the
+    /// transcript's file name is used, never its content). This is authoritative, because the user
+    /// can switch conversations inside one session (`/resume`, `/clear`).
+    fn resolve_claude_conversation_id(&self, session: &ade_sessions::ManagedSession) -> Option<String> {
+        if session.info.agent != ProcessAgent::Claude
+            || session.info.state != SessionState::Running
+            || std::env::var_os("MINY_NO_TRANSCRIPT").is_some()
+        {
+            return None;
+        }
+        let home = ade_transcript::claude_home()?;
+        let root = session.root_pid()?;
+        let mut pids = vec![root];
+        pids.extend(ade_sessions::descendant_pids(root));
+        let path = ade_transcript::find_claude_session(&home, &pids)
+            .and_then(|r| ade_transcript::find_claude_transcript(&home, &r))?;
+        path.file_stem()
+            .and_then(|n| n.to_str())
+            .filter(|n| ade_sessions::is_valid_resume_id(n))
+            .map(str::to_owned)
+    }
+
+    /// Conversation id to persist for a session: freshly resolved while it runs, otherwise the
+    /// last one we saw.
+    fn claude_resume_id(&self, session: &ade_sessions::ManagedSession) -> Option<String> {
+        if session.info.agent != ProcessAgent::Claude {
+            return None;
+        }
+        self.resolve_claude_conversation_id(session)
+            .or_else(|| self.manager.resume_id(session.info.id).map(str::to_owned))
     }
 
     fn remember_all_sessions(&mut self) {
@@ -1359,11 +1419,12 @@ impl AppModel {
                     session.info.agent,
                     session.info.cwd.clone(),
                     session.info.title.clone(),
+                    self.claude_resume_id(session),
                 )
             })
             .collect();
-        for (agent, cwd, title) in sessions {
-            self.remember_recent(agent, &cwd, &title);
+        for (agent, cwd, title, resume_id) in sessions {
+            self.remember_recent(agent, &cwd, &title, resume_id);
         }
     }
 
@@ -1375,9 +1436,15 @@ impl AppModel {
         self.recent_sessions = state.recent_sessions.clone();
         let now = now_epoch_secs().max(0) as u64;
         for session in &state.sessions {
-            if !self.recent_sessions.iter().any(|r| {
-                r.agent == session.agent && r.cwd == session.cwd && r.title == session.title
-            }) {
+            let known = self.recent_sessions.iter().any(|r| {
+                r.agent == session.agent
+                    && match (&r.resume_id, &session.resume_id) {
+                        (Some(a), Some(b)) => a == b,
+                        (None, None) => r.cwd == session.cwd && r.title == session.title,
+                        _ => false,
+                    }
+            });
+            if !known {
                 self.recent_sessions.insert(
                     0,
                     RecentSession {
@@ -1385,6 +1452,7 @@ impl AppModel {
                         cwd: session.cwd.clone(),
                         title: session.title.clone(),
                         closed_at: now,
+                        resume_id: session.resume_id.clone(),
                     },
                 );
             }
@@ -1429,11 +1497,12 @@ impl AppModel {
         for saved in &state.sessions {
             let agent = from_persisted_agent(saved.agent);
             let cwd = PathBuf::from(&saved.cwd);
-            match self.manager.spawn_restored_with_config(
+            match self.manager.spawn_resumed_with_config(
                 agent,
                 cwd,
                 saved.title.clone(),
                 saved.tab_open,
+                saved.resume_id.clone(),
                 config,
             ) {
                 SpawnOutcome::Started(id) => {
@@ -1513,6 +1582,7 @@ impl AppModel {
                 cwd: s.info.cwd.to_string_lossy().into_owned(),
                 title: s.info.title.clone(),
                 tab_open: s.info.tab_open,
+                resume_id: self.claude_resume_id(s),
             });
         }
 
@@ -2063,6 +2133,15 @@ impl AppModel {
             cell_height: self.cell_height.max(1),
             scrollback: 10_000,
         };
+        // Restarting must reopen THIS conversation, not the newest one in the folder: look up the
+        // live conversation id before the old process goes away.
+        let fresh = self
+            .manager
+            .session(id)
+            .and_then(|s| self.resolve_claude_conversation_id(s));
+        if let Some(cid) = fresh {
+            self.manager.set_resume_id(id, Some(cid));
+        }
         let notice = self
             .manager
             .restart_with_continue(id, config, selected_mcps)?;
@@ -2698,11 +2777,12 @@ impl AppModel {
                     session.info.agent,
                     session.info.cwd.clone(),
                     session.info.title.clone(),
+                    self.manager.resume_id(session.info.id).map(str::to_owned),
                 )
             })
             .collect();
-        for (agent, cwd, title) in closed_metadata {
-            self.remember_recent(agent, &cwd, &title);
+        for (agent, cwd, title, resume_id) in closed_metadata {
+            self.remember_recent(agent, &cwd, &title, resume_id);
         }
         self.manager.set_active_visibility(self.active_session);
         let (now_epoch, tz_offset_secs) = self.usage_clock();
@@ -3557,6 +3637,7 @@ impl AppModel {
                         self.continue_watch.remove(&id);
                         let flag = match agent {
                             ProcessAgent::Codex => "resume --last",
+                            ProcessAgent::Claude if self.manager.resume_id(id).is_some() => "--resume",
                             _ => "--continue",
                         };
                         self.ui.toast = Some(Toast {
@@ -4613,11 +4694,12 @@ impl AppModel {
                 if let Some(saved) = self.recent_sessions.get(index).cloned() {
                     let agent = from_persisted_agent(saved.agent);
                     let config = self.terminal_config();
-                    match self.manager.spawn_restored_with_config(
+                    match self.manager.spawn_resumed_with_config(
                         agent,
                         PathBuf::from(&saved.cwd),
                         saved.title,
                         true,
+                        saved.resume_id.clone(),
                         config,
                     ) {
                         SpawnOutcome::Started(id) => {
@@ -4852,14 +4934,17 @@ impl AppModel {
                     }
                     Effects::damage(DamageKind::Chrome)
                 } else if let Some(id) = self.pending_termination.take() {
-                    if let Some((agent, cwd, title)) = self.manager.session(id).map(|session| {
-                        (
-                            session.info.agent,
-                            session.info.cwd.clone(),
-                            session.info.title.clone(),
-                        )
-                    }) {
-                        self.remember_recent(agent, &cwd, &title);
+                    if let Some((agent, cwd, title, resume_id)) =
+                        self.manager.session(id).map(|session| {
+                            (
+                                session.info.agent,
+                                session.info.cwd.clone(),
+                                session.info.title.clone(),
+                                self.claude_resume_id(session),
+                            )
+                        })
+                    {
+                        self.remember_recent(agent, &cwd, &title, resume_id);
                     }
                     self.manager.remove(id);
                     self.views.remove(&id);
@@ -6786,6 +6871,92 @@ mod tests {
     }
 
     #[test]
+    fn recent_sessions_keep_distinct_conversations_of_one_folder() {
+        let mut model = AppModel::new(Arc::new(|| {}));
+        let cwd = std::path::Path::new("C:/work/projeler");
+        let a = "0f8fad5b-d9cb-469f-a165-70867728950e".to_owned();
+        let b = "1a2b3c4d-1111-2222-3333-444455556666".to_owned();
+        // Same folder, same title (the old folder-name title), two different conversations.
+        model.remember_recent(ProcessAgent::Claude, cwd, "projeler", Some(a.clone()));
+        model.remember_recent(ProcessAgent::Claude, cwd, "projeler", Some(b.clone()));
+        assert_eq!(model.recent_sessions.len(), 2, "must not collapse into one entry");
+        assert_eq!(model.recent_sessions[0].resume_id.as_deref(), Some(b.as_str()));
+        // Closing the first one again moves it to the top instead of duplicating it.
+        model.remember_recent(ProcessAgent::Claude, cwd, "Yeni ad", Some(a.clone()));
+        assert_eq!(model.recent_sessions.len(), 2);
+        assert_eq!(model.recent_sessions[0].resume_id.as_deref(), Some(a.as_str()));
+        assert_eq!(model.recent_sessions[0].title, "Yeni ad");
+        // Unsafe ids are dropped instead of being stored.
+        model.remember_recent(ProcessAgent::Claude, cwd, "x", Some("a&calc".into()));
+        assert!(model.recent_sessions[0].resume_id.is_none());
+    }
+
+    #[test]
+    fn snapshot_carries_the_conversation_id_of_each_claude_session() {
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut model = AppModel::new(Arc::new(|| {}));
+        model.reduce(AppEvent::SpawnCustom {
+            agent: ProcessAgent::Claude,
+            cwd: std::env::current_dir().unwrap(),
+            program: "cmd.exe".into(),
+            args: vec!["/C".into(), "ping -n 10 127.0.0.1 >NUL".into()],
+        });
+        let id = model.active_session.expect("session");
+        let cid = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        model.manager.set_resume_id(id, Some(cid.into()));
+        let snap = model.snapshot_persisted_state();
+        assert_eq!(snap.sessions[0].resume_id.as_deref(), Some(cid));
+        model.manager.clear();
+    }
+
+    #[test]
+    fn restart_and_snapshots_use_the_live_conversation_not_a_stale_or_folder_default() {
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("miny-resume-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let mut model = AppModel::new(Arc::new(|| {}));
+        model.reduce(AppEvent::SpawnCustom {
+            agent: ProcessAgent::Claude,
+            cwd: cwd.clone(),
+            program: "cmd.exe".into(),
+            args: vec!["/C".into(), "ping -n 20 127.0.0.1 >NUL".into()],
+        });
+        let sid = model.active_session.unwrap();
+        let root = model.manager.session(sid).unwrap().root_pid().expect("root pid");
+        let fresh = "live-conversation-0042";
+        std::fs::write(
+            home.join("sessions").join(format!("{root}.json")),
+            format!(
+                r#"{{"pid":{root},"sessionId":"{fresh}","cwd":{:?},"status":"idle"}}"#,
+                cwd.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let proj = home
+            .join("projects")
+            .join(ade_transcript::encode_project_dir(&cwd.to_string_lossy()));
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join(format!("{fresh}.jsonl")), "{}\n").unwrap();
+        unsafe { std::env::set_var("MINY_CLAUDE_HOME", &home) };
+        // A stale id from before the user switched conversations inside this session.
+        model.manager.set_resume_id(sid, Some("stale-conversation-0001".into()));
+        let session = model.manager.session(sid).unwrap();
+        assert_eq!(model.claude_resume_id(session).as_deref(), Some(fresh));
+        assert_eq!(
+            model.snapshot_persisted_state().sessions[0].resume_id.as_deref(),
+            Some(fresh)
+        );
+        // Restarting (for example after saving MCP servers) pins the live conversation first.
+        let _ = model.restart_session_with_continue(sid, None);
+        assert_eq!(model.manager.resume_id(sid), Some(fresh));
+        unsafe { std::env::remove_var("MINY_CLAUDE_HOME") };
+        model.manager.clear();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn tool_script_installs_when_missing_and_signs_in_when_found() {
         let (agent, install) = tool_script(0, None).expect("claude");
         assert_eq!(agent, ProcessAgent::Claude);
@@ -8249,6 +8420,7 @@ mod tests {
             cwd: dir.join("missing-dir-xyz").to_string_lossy().into_owned(),
             title: "silinmis-proje".into(),
             tab_open: true,
+            resume_id: None,
         });
         ade_state::save_state_atomic(&state_path, &snap).expect("save state");
 

@@ -1,3 +1,4 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
 mod claude_probe;
 mod clipboard;
 mod folder_path;
@@ -5,6 +6,7 @@ mod folder_picker;
 mod ministur_parse;
 mod model;
 mod claude_screen;
+mod console;
 mod sound;
 mod transcript_ministur;
 mod updater;
@@ -1894,6 +1896,17 @@ impl ApplicationHandler<Wake> for App {
 
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if !args.is_empty() {
+        // GUI program: reconnect stdout / stderr to the launching terminal for CLI modes.
+        console::attach_parent_console();
+    }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "--version" || arg == "-V")
+    {
+        println!("Miny {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if args.first().is_some_and(|arg| arg == "--measure-sessions") {
         let count = args
             .get(1)

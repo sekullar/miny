@@ -439,6 +439,9 @@ pub struct SessionManager {
     sessions: Vec<ManagedSession>,
     wake: Arc<dyn Fn() + Send + Sync>,
     claude_status_enabled: bool,
+    /// Claude conversation id of each session (resumed with `--resume <id>` instead of `--continue`,
+    /// which would reopen whatever conversation is newest in the folder).
+    resume_ids: std::collections::HashMap<SessionId, String>,
 }
 
 impl Default for SessionManager {
@@ -517,6 +520,11 @@ pub struct PreparedClaudeLaunch {
     pub launch_notice: Option<String>,
 }
 
+/// A Claude conversation id is a UUID-like token; anything else is never put on a command line.
+pub fn is_valid_resume_id(id: &str) -> bool {
+    (8..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
 /// Build the full Claude CLI argument vector for a single session, combining:
 /// 1. Optional `--settings <miny-status tmp>` (when `claude_status_enabled`, respecting user `--settings`)
 /// 2. Optional `--continue` (when resuming/continuing the folder's latest conversation)
@@ -526,6 +534,28 @@ pub fn prepare_claude_full_args(
     cwd: &Path,
     base_args: &[String],
     continue_session: bool,
+    selected_mcps: &[String],
+    claude_status_enabled: bool,
+) -> PreparedClaudeLaunch {
+    prepare_claude_full_args_resume(
+        session_key,
+        cwd,
+        base_args,
+        continue_session,
+        None,
+        selected_mcps,
+        claude_status_enabled,
+    )
+}
+
+/// Like [`prepare_claude_full_args`], but resumes the exact conversation `resume_id` (when valid)
+/// with `--resume <id>`; otherwise falls back to `--continue` (newest conversation in the folder).
+pub fn prepare_claude_full_args_resume(
+    session_key: &str,
+    cwd: &Path,
+    base_args: &[String],
+    continue_session: bool,
+    resume_id: Option<&str>,
     selected_mcps: &[String],
     claude_status_enabled: bool,
 ) -> PreparedClaudeLaunch {
@@ -550,8 +580,16 @@ pub fn prepare_claude_full_args(
         (base_args.to_vec(), None)
     };
 
-    if continue_session && !args.iter().any(|a| a == "--continue" || a == "-c") {
-        args.push("--continue".to_owned());
+    let user_chose_conversation = args
+        .iter()
+        .any(|a| matches!(a.as_str(), "--continue" | "-c" | "--resume" | "-r"));
+    if !user_chose_conversation {
+        if let Some(id) = resume_id.filter(|r| is_valid_resume_id(r)) {
+            args.push("--resume".to_owned());
+            args.push(id.to_owned());
+        } else if continue_session {
+            args.push("--continue".to_owned());
+        }
     }
 
     let claude_cfg = ade_state::default_claude_config_path();
@@ -678,7 +716,24 @@ impl SessionManager {
             sessions: Vec::new(),
             wake,
             claude_status_enabled: true,
+            resume_ids: std::collections::HashMap::new(),
         }
+    }
+
+    /// Remember (or clear) the conversation id used to resume `id` precisely.
+    pub fn set_resume_id(&mut self, id: SessionId, resume_id: Option<String>) {
+        match resume_id.filter(|r| is_valid_resume_id(r)) {
+            Some(r) => {
+                self.resume_ids.insert(id, r);
+            }
+            None => {
+                self.resume_ids.remove(&id);
+            }
+        }
+    }
+
+    pub fn resume_id(&self, id: SessionId) -> Option<&str> {
+        self.resume_ids.get(&id).map(String::as_str)
     }
 
     pub fn set_claude_status_enabled(&mut self, enabled: bool) {
@@ -784,7 +839,7 @@ impl SessionManager {
         env_var: &str,
         config: TerminalConfig,
     ) -> Result<SpawnOutcome, String> {
-        self.spawn_named_inner(agent, cwd, None, true, name, env_var, false, config)
+        self.spawn_named_inner(agent, cwd, None, true, name, env_var, false, None, config)
     }
 
     /// Restore a previously persisted session on startup using the agent's `--continue` /
@@ -796,6 +851,19 @@ impl SessionManager {
         cwd: PathBuf,
         title: String,
         tab_open: bool,
+        config: TerminalConfig,
+    ) -> SpawnOutcome {
+        self.spawn_resumed_with_config(agent, cwd, title, tab_open, None, config)
+    }
+
+    /// Restore a session; for Claude with a known `resume_id` the exact conversation is resumed.
+    pub fn spawn_resumed_with_config(
+        &mut self,
+        agent: AgentKind,
+        cwd: PathBuf,
+        title: String,
+        tab_open: bool,
+        resume_id: Option<String>,
         config: TerminalConfig,
     ) -> SpawnOutcome {
         if !cwd.is_dir() {
@@ -917,6 +985,7 @@ impl SessionManager {
             name,
             env_var,
             true,
+            resume_id.clone(),
             config,
         ) {
             Ok(outcome) => outcome,
@@ -968,6 +1037,7 @@ impl SessionManager {
         name: &str,
         env_var: &str,
         continue_session: bool,
+        resume_id: Option<String>,
         config: TerminalConfig,
     ) -> Result<SpawnOutcome, String> {
         let Some(path) = resolve_agent_executable(name, env_var) else {
@@ -1017,11 +1087,12 @@ impl SessionManager {
         let next_session_id = SessionId(self.next_id + 1);
         let (final_args, temp_settings_file, temp_mcp_file, launch_notice) =
             if agent == AgentKind::Claude {
-                let prepared = prepare_claude_full_args(
+                let prepared = prepare_claude_full_args_resume(
                     &next_session_id.as_ui_id(),
                     &cwd,
                     &base_args,
                     continue_session,
+                    resume_id.as_deref(),
                     &[],
                     self.claude_status_enabled,
                 );
@@ -1054,6 +1125,9 @@ impl SessionManager {
             launch_notice,
             config,
         )?;
+        if agent == AgentKind::Claude {
+            self.set_resume_id(id, resume_id);
+        }
         if let Some(s) = self.session_mut(id) {
             if let Some(t) = title_override.filter(|t| !t.trim().is_empty()) {
                 s.info.title = t;
@@ -1247,6 +1321,7 @@ impl SessionManager {
         let _ = self.poll();
         let wake = self.wake.clone();
         let claude_status_enabled = self.claude_status_enabled;
+        let resume_id = self.resume_ids.get(&id).cloned();
         let s = self
             .sessions
             .iter_mut()
@@ -1291,11 +1366,12 @@ impl SessionManager {
 
         let (args, temp_settings_file, temp_mcp_file, launch_notice) =
             if s.info.agent == AgentKind::Claude {
-                let prepared = prepare_claude_full_args(
+                let prepared = prepare_claude_full_args_resume(
                     &s.info.id.as_ui_id(),
                     &s.command.cwd,
                     &base_args,
                     true,
+                    resume_id.as_deref(),
                     &next_mcps,
                     claude_status_enabled,
                 );
@@ -3392,5 +3468,29 @@ mod tests {
 
         manager.terminate_all();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_resumes_the_exact_conversation_when_the_id_is_known() {
+        let dir = std::env::temp_dir();
+        let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        let exact = prepare_claude_full_args_resume("r1", &dir, &[], true, Some(id), &[], false);
+        let pos = exact.args.iter().position(|a| a == "--resume").expect("--resume");
+        assert_eq!(exact.args[pos + 1], id);
+        assert!(!exact.args.iter().any(|a| a == "--continue"), "never both: {:?}", exact.args);
+        // Without an id the old "newest conversation in the folder" behaviour is the fallback.
+        let latest = prepare_claude_full_args_resume("r2", &dir, &[], true, None, &[], false);
+        assert!(latest.args.iter().any(|a| a == "--continue"));
+        // Ids that could smuggle shell syntax are never put on the command line.
+        for bad in ["a b", "x;rm", "id&calc", "../../x", "short", "1\n2"] {
+            let r = prepare_claude_full_args_resume("r3", &dir, &[], true, Some(bad), &[], false);
+            assert!(!r.args.iter().any(|a| a == "--resume"), "{bad:?}: {:?}", r.args);
+        }
+        // An explicit user choice is respected.
+        let user = vec!["--resume".to_owned(), "mine-12345678".to_owned()];
+        let r = prepare_claude_full_args_resume("r4", &dir, &user, true, Some(id), &[], false);
+        assert_eq!(r.args.iter().filter(|a| *a == "--resume").count(), 1);
+        assert!(!is_valid_resume_id(""));
+        assert!(is_valid_resume_id(id));
     }
 }

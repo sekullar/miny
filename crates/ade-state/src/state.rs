@@ -167,6 +167,8 @@ pub struct PersistedSession {
     pub cwd: String,
     pub title: String,
     pub tab_open: bool,
+    /// Agent conversation id (an opaque token, never content) so the exact conversation reopens.
+    pub resume_id: Option<String>,
 }
 
 /// Privacy-safe metadata for a session that can be resumed from the agent's own history.
@@ -176,6 +178,14 @@ pub struct RecentSession {
     pub cwd: String,
     pub title: String,
     pub closed_at: u64,
+    /// Agent conversation id used to resume exactly this conversation.
+    pub resume_id: Option<String>,
+}
+
+/// Conversation ids are UUID-like tokens; anything else is dropped on load and never reaches a
+/// command line.
+pub fn is_valid_resume_id(id: &str) -> bool {
+    (8..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 /// Persisted window position, logical/physical size, maximized state, and screen name.
@@ -588,6 +598,9 @@ pub fn serialize_state(state: &AppState) -> String {
         out.push_str(&format!("\"agent\":{},", quote_string(s.agent.as_str())));
         out.push_str(&format!("\"cwd\":{},", quote_string(&s.cwd)));
         out.push_str(&format!("\"title\":{},", quote_string(&s.title)));
+        if let Some(rid) = s.resume_id.as_deref().filter(|r| is_valid_resume_id(r)) {
+            out.push_str(&format!("\"resume_id\":{},", quote_string(rid)));
+        }
         out.push_str(&format!("\"tab_open\":{}", s.tab_open));
         out.push('}');
     }
@@ -607,8 +620,14 @@ pub fn serialize_state(state: &AppState) -> String {
         if idx > 0 {
             out.push_str(", ");
         }
+        let resume = s
+            .resume_id
+            .as_deref()
+            .filter(|r| is_valid_resume_id(r))
+            .map(|r| format!("\"resume_id\":{},", quote_string(r)))
+            .unwrap_or_default();
         out.push_str(&format!(
-            "{{\"agent\":{},\"cwd\":{},\"title\":{},\"closed_at\":{}}}",
+            "{{\"agent\":{},\"cwd\":{},\"title\":{},{resume}\"closed_at\":{}}}",
             quote_string(s.agent.as_str()),
             quote_string(&s.cwd),
             quote_string(&s.title),
@@ -836,6 +855,7 @@ pub fn deserialize_state(input: &str) -> Result<AppState, StateError> {
                     let mut cwd: Option<String> = None;
                     let mut title: Option<String> = None;
                     let mut tab_open: bool = true;
+                    let mut resume_id: Option<String> = None;
                     asc.scan_object(2, |sk, ssc| match sk {
                         Some("agent") => {
                             if let Some(kb) = ssc.read_small_str_or_skip::<16>(3)?
@@ -859,6 +879,12 @@ pub fn deserialize_state(input: &str) -> Result<AppState, StateError> {
                             }
                             Ok(true)
                         }
+                        Some("resume_id") => {
+                            resume_id = ssc
+                                .read_bounded_string_or_skip(3, 64)?
+                                .filter(|r| is_valid_resume_id(r));
+                            Ok(true)
+                        }
                         _ => Ok(false),
                     })?;
                     if let (Some(agent), Some(cwd)) = (agent, cwd)
@@ -875,6 +901,7 @@ pub fn deserialize_state(input: &str) -> Result<AppState, StateError> {
                             cwd,
                             title,
                             tab_open,
+                            resume_id,
                         });
                     }
                     Ok(true)
@@ -1004,6 +1031,7 @@ pub fn deserialize_state(input: &str) -> Result<AppState, StateError> {
                     let mut cwd = None;
                     let mut title = None;
                     let mut closed_at = 0;
+                    let mut resume_id: Option<String> = None;
                     asc.scan_object(2, |key, field| match key {
                         Some("agent") => {
                             if let Some(value) = field.read_small_str_or_skip::<16>(3)?
@@ -1025,6 +1053,12 @@ pub fn deserialize_state(input: &str) -> Result<AppState, StateError> {
                             closed_at = field.read_u64_or_skip(3)?.unwrap_or(0);
                             Ok(true)
                         }
+                        Some("resume_id") => {
+                            resume_id = field
+                                .read_bounded_string_or_skip(3, 64)?
+                                .filter(|r| is_valid_resume_id(r));
+                            Ok(true)
+                        }
                         _ => Ok(false),
                     })?;
                     if let (Some(agent), Some(cwd), Some(title)) = (agent, cwd, title) {
@@ -1033,6 +1067,7 @@ pub fn deserialize_state(input: &str) -> Result<AppState, StateError> {
                             cwd,
                             title,
                             closed_at,
+                            resume_id,
                         });
                     }
                     Ok(true)

@@ -76,7 +76,7 @@ Design notes live in [`docs/`](docs/) (architecture, display-list API, measureme
 
 ## Privacy
 
-Miny runs entirely on your machine. It does not read your agent credentials or tokens and sends nothing about you anywhere. The only network requests are the `agy usage` call that the agy CLI makes itself (on startup or on request) and a single request to the GitHub Releases API to check for a newer Miny (at most every 12 hours; set `MINY_NO_UPDATE_CHECK=1` to turn it off). Updates are downloaded only from this repository's releases and verified against the SHA-256 published in the release notes before anything is installed. Miny persists only an allow-listed set of fields (agent type, folder, title, window and settings state, last known quota numbers). Conversation text is never written to disk by Miny.
+Miny runs entirely on your machine. It does not read your agent credentials or tokens and sends nothing about you anywhere. The only network requests are the `agy usage` call that the agy CLI makes itself (on startup or on request) and a single request to the GitHub Releases API to check for a newer Miny (at most every 12 hours; set `MINY_NO_UPDATE_CHECK=1` to turn it off). Updates are downloaded only from this repository's releases and verified against the SHA-256 published in the release notes before anything is installed. Miny persists only an allow-listed set of fields (agent type, folder, title, the conversation id used to reopen exactly that conversation, window and settings state, last known quota numbers). Conversation text is never written to disk by Miny.
 
 ## License and credits
 

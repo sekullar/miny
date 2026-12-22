@@ -576,18 +576,21 @@ mod tests {
                     cwd: r"C:\Users\test\projeler\sentinel-hub".into(),
                     title: "fix/tasklist-cpu".into(),
                     tab_open: true,
+                    resume_id: None,
                 },
                 PersistedSession {
                     agent: PersistedAgent::Codex,
                     cwd: r"C:\Users\test\projeler\viola".into(),
                     title: "ses-odağı".into(),
                     tab_open: false,
+                    resume_id: None,
                 },
                 PersistedSession {
                     agent: PersistedAgent::Agy,
                     cwd: r"C:\Users\test\projeler\Miny".into(),
                     title: "ayar ekranı".into(),
                     tab_open: true,
+                    resume_id: None,
                 },
             ],
             open_tab_indices: vec![2, 0],
@@ -913,6 +916,7 @@ mod tests {
                 cwd: r"C:\work\synthetic".into(),
                 title: "synthetic title".into(),
                 closed_at: 1234,
+                resume_id: None,
             }],
             clean_exit: false,
             ..AppState::default()
@@ -1092,5 +1096,39 @@ mod tests {
         ] {
             assert!(!dump.contains(canary), "canary leaked: {canary}");
         }
+    }
+
+    #[test]
+    fn resume_ids_round_trip_and_unsafe_ids_are_dropped() {
+        let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        let state = AppState {
+            sessions: vec![PersistedSession {
+                agent: PersistedAgent::Claude,
+                cwd: r"C:\work\a".into(),
+                title: "Birinci".into(),
+                tab_open: true,
+                resume_id: Some(id.into()),
+            }],
+            recent_sessions: vec![RecentSession {
+                agent: PersistedAgent::Claude,
+                cwd: r"C:\work\a".into(),
+                title: "Birinci".into(),
+                closed_at: 5,
+                resume_id: Some(id.into()),
+            }],
+            ..AppState::default()
+        };
+        let json = serialize_state(&state);
+        assert!(json.contains(id));
+        let back = deserialize_state(&json).expect("loads");
+        assert_eq!(back.sessions[0].resume_id.as_deref(), Some(id));
+        assert_eq!(back.recent_sessions[0].resume_id.as_deref(), Some(id));
+        // A tampered file must never carry shell syntax into a command line.
+        let evil = json.replace(id, "x&calc.exe");
+        let back = deserialize_state(&evil).expect("still loads");
+        assert_eq!(back.sessions[0].resume_id, None);
+        assert_eq!(back.recent_sessions[0].resume_id, None);
+        // Legacy files (no resume_id at all) keep loading.
+        assert!(!serialize_state(&AppState::default()).contains("resume_id"));
     }
 }
