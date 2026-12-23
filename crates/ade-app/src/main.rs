@@ -3530,6 +3530,64 @@ mod tests {
         assert!(found, "ConPTY did not expose the fake command output");
     }
 
+    /// Manual memory probe (read-only, own process): private-byte cost of terminal history.
+    /// `cargo test -p ade-app scrollback_memory_probe -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn scrollback_memory_probe() {
+        let _guard = PTY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let pid = std::process::id();
+        // One configuration per process (`MINY_PROBE_COLS`, `MINY_PROBE_CAP`): the allocator reuses
+        // freed memory, so several runs in one process distort each other.
+        let env_num = |key: &str, default: usize| -> usize {
+            std::env::var(key)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(default)
+        };
+        let configs = [(env_num("MINY_PROBE_COLS", 120) as u16, env_num("MINY_PROBE_CAP", 10_000))];
+        for (cols, cap) in configs {
+            let before = ade_sessions::private_usage_process(pid).unwrap_or(0);
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+            let session = Session::spawn(
+                SpawnOptions {
+                    program: "cmd.exe".into(),
+                    args: vec![
+                        "/C".into(),
+                        "@for /L %i in (1,1,12000) do @echo LINE_%i_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                    ],
+                    cols,
+                    lines: 40,
+                    scrollback: cap,
+                    ..Default::default()
+                },
+                wake,
+            )
+            .expect("ConPTY spawn");
+            let mut last = 0;
+            for _ in 0..600 {
+                let h = session.term.lock().grid().history_size();
+                if h >= cap.saturating_sub(10) || (h == last && h > 0 && last + 1_000 > cap) {
+                    break;
+                }
+                last = h;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let history = session.term.lock().grid().history_size();
+            std::thread::sleep(Duration::from_millis(300));
+            let after = ade_sessions::private_usage_process(pid).unwrap_or(0);
+            let delta = after.saturating_sub(before);
+            println!(
+                "cols={cols} cap={cap}: history={history} lines, private +{:.1} MB ({:.0} bytes/line)",
+                delta as f64 / 1_048_576.0,
+                delta as f64 / history.max(1) as f64
+            );
+            drop(session);
+        }
+    }
+
     #[test]
     fn conpty_scrollback_displays_all_view_rows_after_200_lines() {
         let _guard = PTY_TEST_LOCK

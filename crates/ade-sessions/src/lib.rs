@@ -418,11 +418,26 @@ fn apply_conpty_claude_env_scrub(
     }
 }
 
+/// Terminal history kept for Claude sessions. Claude keeps the whole conversation in its own
+/// transcript (Ministur reads it from there), so Miny's copy of the scrollback is mostly
+/// redundant; a full 10,000-line history costs 30-50 MB per session. Codex, agy and plain shells
+/// keep the full history because the terminal is the only place their older output lives.
+pub const CLAUDE_SCROLLBACK_LINES: usize = 3_000;
+
+/// Scrollback depth actually used for `agent` when `requested` lines were asked for.
+pub fn scrollback_limit(agent: AgentKind, requested: usize) -> usize {
+    match agent {
+        AgentKind::Claude => requested.min(CLAUDE_SCROLLBACK_LINES),
+        _ => requested,
+    }
+}
+
 fn spawn_term_session(
     agent: AgentKind,
     mut opts: SpawnOptions,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) -> std::io::Result<TermSession> {
+    opts.scrollback = scrollback_limit(agent, opts.scrollback);
     if agent == AgentKind::Claude {
         let scrubbed = collect_scrubbed_claude_env_keys();
         let (program, args) = apply_conpty_claude_env_scrub(opts.program, opts.args, &scrubbed);
@@ -2294,6 +2309,15 @@ pub const RAM_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_claude_scrollback_is_capped() {
+        assert_eq!(scrollback_limit(AgentKind::Claude, 10_000), CLAUDE_SCROLLBACK_LINES);
+        assert_eq!(scrollback_limit(AgentKind::Claude, 200), 200);
+        assert_eq!(scrollback_limit(AgentKind::Codex, 10_000), 10_000);
+        assert_eq!(scrollback_limit(AgentKind::Agy, 10_000), 10_000);
+        assert_eq!(scrollback_limit(AgentKind::Shell, 10_000), 10_000);
+    }
+
     use super::*;
     use std::sync::Mutex;
     use std::time::Instant;

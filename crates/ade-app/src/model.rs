@@ -6781,6 +6781,53 @@ mod tests {
     }
 
     #[test]
+    fn claude_sessions_keep_a_capped_terminal_history_but_shells_keep_all() {
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut model = AppModel::new(Arc::new(|| {}));
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let print = vec![
+            "/C".to_string(),
+            "@for /L %i in (1,1,6000) do @echo LINE_%i".to_string(),
+        ];
+        let mut depth = |agent: ProcessAgent| -> usize {
+            model.reduce(AppEvent::SpawnCustom {
+                agent,
+                cwd: cwd.clone(),
+                program: "cmd.exe".into(),
+                args: print.clone(),
+            });
+            let id = model.active_session.unwrap();
+            let mut last = 0;
+            for _ in 0..400 {
+                let h = model
+                    .manager
+                    .session(id)
+                    .unwrap()
+                    .terminal()
+                    .unwrap()
+                    .term
+                    .lock()
+                    .grid()
+                    .history_size();
+                if h > 0 && h == last && h > 2_900 {
+                    break;
+                }
+                last = h;
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            last
+        };
+        let claude = depth(ProcessAgent::Claude);
+        let shell = depth(ProcessAgent::Shell);
+        assert!(
+            (2_900..=3_000).contains(&claude),
+            "claude history must stop at the cap, got {claude}"
+        );
+        assert!(shell > 5_000, "shell keeps the full history, got {shell}");
+        model.manager.terminate_all();
+    }
+
+    #[test]
     fn finish_sound_toggle_persists_and_previews() {
         let mut model = AppModel::new(Arc::new(|| {}));
         assert!(model.settings.finish_sound, "on by default");
