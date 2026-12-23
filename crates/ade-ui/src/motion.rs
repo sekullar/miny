@@ -2104,6 +2104,8 @@ fn mark_target_region(target: &HitTarget, dmg: &mut MotionDamage) {
         | HitTarget::SettingsRamStep(_)
         | HitTarget::SettingsToggleRestore
         | HitTarget::SettingsToggleFinishSound
+        | HitTarget::SettingsRemoteToggle
+        | HitTarget::SettingsRemoteAction
         | HitTarget::SettingsFontStep(_)
         | HitTarget::SettingsToggleClaudeStatus
         | HitTarget::SettingsToggleClaudeProbe
@@ -2474,6 +2476,9 @@ mod tests {
             can_increase_scroll_speed: true,
             tools_installed: [true; 3],
             finish_sound: true,
+            remote_enabled: false,
+            remote_status: String::new(),
+            remote_action: String::new(),
         });
         assert!(!ctrl.set_pointer_hover(Some(HitTarget::SettingsRamStep(-1)), Some(btn_rect), &ui));
         assert!(!ctrl.set_pointer_pressed(Some(HitTarget::SettingsFontStep(1)), Some(btn_rect), &ui));
@@ -2529,6 +2534,9 @@ mod tests {
             can_increase_scroll_speed: true,
             tools_installed: [true; 3],
             finish_sound: true,
+            remote_enabled: false,
+            remote_status: String::new(),
+            remote_action: "Eşleştir".into(),
         });
 
         let samples = HitTarget::all_variant_samples();

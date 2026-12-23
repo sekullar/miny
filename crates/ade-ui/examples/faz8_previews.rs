@@ -496,6 +496,9 @@ fn main() {
             can_increase_scroll_speed: true,
             tools_installed: [true; 3],
             finish_sound: true,
+            remote_enabled: false,
+            remote_status: String::new(),
+            remote_action: String::new(),
         });
         render_state_png(
             &root,

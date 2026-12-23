@@ -538,6 +538,37 @@ pub fn from_ui_color_theme(theme: ColorTheme) -> PersistedColorTheme {
     }
 }
 
+const REMOTE_PAIR_TITLE: &str = "Telefon eşleşmek istiyor";
+const REMOTE_REVOKE_TITLE: &str = "Telefonu kaldır?";
+const REMOTE_CODE_TITLE: &str = "Telefonu eşleştir";
+
+/// What remote devices see of the sessions. Plain shells are not exposed.
+fn remote_session_info(entry: &SessionEntry) -> Option<ade_remote::SessionInfo> {
+    let agent = match entry.agent {
+        AgentKind::Claude => ade_remote::Agent::Claude,
+        AgentKind::Codex => ade_remote::Agent::Codex,
+        AgentKind::Agy => ade_remote::Agent::Agy,
+        AgentKind::Shell => return None,
+    };
+    let status = match entry.status {
+        SessionStatus::Running => ade_remote::SessionStatus::Working,
+        SessionStatus::WaitingApproval => ade_remote::SessionStatus::WaitingApproval,
+        SessionStatus::Finished => ade_remote::SessionStatus::Finished,
+        SessionStatus::Error(_) | SessionStatus::ExitedUnknown | SessionStatus::NotFound => {
+            ade_remote::SessionStatus::Error
+        }
+        _ => ade_remote::SessionStatus::Idle,
+    };
+    Some(ade_remote::SessionInfo {
+        id: entry.id.clone(),
+        agent,
+        title: entry.title.clone(),
+        project: entry.project.clone(),
+        status,
+        ram_bytes: entry.ram_bytes,
+    })
+}
+
 pub fn to_ui_status(state: &SessionState) -> SessionStatus {
     match state {
         SessionState::Running => SessionStatus::Running,
@@ -766,6 +797,10 @@ pub struct AppModel {
     sound_request: bool,
     last_sound_at: Option<Instant>,
     claude_busy: bool,
+    /// Remote management brain; `None` while the feature is off (no state, no cost).
+    remote: Option<crate::remote::RemoteHub>,
+    /// What the open remote confirm dialog decides (pairing approval or removing the phone).
+    pending_remote: Option<crate::remote::RemoteConfirm>,
     /// An interactive agent UI (`/resume`, `/model`, ...) is open: Ministür shows the terminal
     /// itself and forwards every key so arrows / Enter / Esc work exactly like in Code.
     tui_overlay: bool,
@@ -885,6 +920,8 @@ impl AppModel {
             sound_request: false,
             last_sound_at: None,
             claude_busy: false,
+            remote: None,
+            pending_remote: None,
             tui_overlay: false,
             pending_submits: HashMap::new(),
             last_paste_at: HashMap::new(),
@@ -1646,6 +1683,9 @@ impl AppModel {
             can_increase_scroll_speed: self.settings.scroll_speed_pct < max_scroll,
             tools_installed: tool_installed_flags(),
             finish_sound: self.settings.finish_sound,
+            remote_enabled: self.remote.is_some(),
+            remote_status: self.remote_row_status(crate::remote::now_ms()).0,
+            remote_action: self.remote_row_status(crate::remote::now_ms()).1,
         }
     }
 
@@ -2182,6 +2222,108 @@ impl AppModel {
             cell_width: self.cell_width.max(1),
             cell_height: self.cell_height.max(1),
             scrollback: 10_000,
+        }
+    }
+
+    pub fn remote_enabled(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    /// Switch remote management on or off. Turning it on loads the paired devices; turning it
+    /// off drops everything held in memory (the stored pairings stay on disk).
+    pub fn set_remote_enabled(&mut self, on: bool) {
+        self.set_remote_enabled_at(on, Some(crate::remote::store_path()));
+    }
+
+    fn set_remote_enabled_at(&mut self, on: bool, path: Option<PathBuf>) {
+        if on {
+            if self.remote.is_none() {
+                self.remote = Some(crate::remote::RemoteHub::open(path));
+            }
+        } else {
+            self.remote = None;
+            self.pending_remote = None;
+        }
+    }
+
+    /// Answer one wire message from the phone; `None` while remote management is off.
+    pub fn remote_handle_wire(&mut self, wire: &str, now_ms: u64) -> Option<String> {
+        let sessions: Vec<ade_remote::SessionInfo> =
+            self.ui.sessions.iter().filter_map(remote_session_info).collect();
+        let hub = self.remote.as_mut()?;
+        let reply = hub.handle_wire(sessions, wire, now_ms);
+        self.sync_remote_prompt(now_ms);
+        Some(reply)
+    }
+
+    pub fn remote_set_link(&mut self, link: crate::remote::Link) {
+        if let Some(hub) = &mut self.remote
+            && hub.link != link
+        {
+            hub.link = link;
+            self.sync_ui();
+        }
+    }
+
+    /// Wire messages to push to the phone (events happened since the last call).
+    pub fn take_remote_pushes(&mut self, now_ms: u64) -> Vec<String> {
+        self.remote.as_mut().map(|h| h.take_pushes(now_ms)).unwrap_or_default()
+    }
+
+    /// Ask the user about a phone that is waiting to pair (once, and never over another dialog).
+    fn sync_remote_prompt(&mut self, now_ms: u64) {
+        let Some(hub) = &self.remote else { return };
+        let Some(request) = hub.pending(now_ms) else {
+            if self.pending_remote == Some(crate::remote::RemoteConfirm::ApprovePairing) {
+                if self.remote_confirm_is_open() {
+                    self.ui.confirm = None;
+                }
+                self.pending_remote = None;
+            }
+            return;
+        };
+        let showing_code = self.pending_remote == Some(crate::remote::RemoteConfirm::ShowCode)
+            && self.remote_confirm_is_open();
+        if self.ui.confirm.is_some() && !showing_code {
+            return;
+        }
+        self.pending_remote = Some(crate::remote::RemoteConfirm::ApprovePairing);
+        self.ui.confirm = Some(Confirm {
+            title: REMOTE_PAIR_TITLE.into(),
+            body: format!(
+                "\"{}\" bu bilgisayardaki oturumları görmek istiyor (yalnızca izleme: oturum listesi ve bitti bildirimleri). Telefon kodu sen verdiysen onayla.",
+                request.name
+            ),
+            ok: "Onayla".into(),
+            cancel: "Reddet".into(),
+            destructive: false,
+        });
+    }
+
+    /// `pending_remote` only counts while one of the remote dialogs is the one on screen, so a
+    /// stale marker can never turn an unrelated confirm (quit, end session) into a remote action.
+    fn remote_confirm_is_open(&self) -> bool {
+        self.ui
+            .confirm
+            .as_ref()
+            .is_some_and(|c| {
+                c.title == REMOTE_PAIR_TITLE
+                    || c.title == REMOTE_REVOKE_TITLE
+                    || c.title == REMOTE_CODE_TITLE
+            })
+    }
+
+    /// Take the remote action that belongs to the dialog being answered, if it is ours.
+    fn take_remote_action(&mut self) -> Option<crate::remote::RemoteConfirm> {
+        let ours = self.remote_confirm_is_open();
+        let action = self.pending_remote.take();
+        if ours { action } else { None }
+    }
+
+    fn remote_row_status(&self, now_ms: u64) -> (String, String) {
+        match &self.remote {
+            Some(hub) => (hub.status_text(now_ms), hub.action_label(now_ms).to_owned()),
+            None => ("Kapalı".into(), String::new()),
         }
     }
 
@@ -2783,6 +2925,9 @@ impl AppModel {
     }
 
     pub fn sync_ui(&mut self) -> bool {
+        if self.remote.is_some() {
+            self.sync_remote_prompt(crate::remote::now_ms());
+        }
         let closed_metadata: Vec<_> = self
             .manager
             .sessions()
@@ -2951,6 +3096,35 @@ impl AppModel {
             }
             if e.agent != AgentKind::Shell {
                 next_status.insert(e.id.clone(), e.status);
+            }
+        }
+        // Remote management: tell paired phones what changed (ids and kinds only, no content).
+        if self.remote.is_some() {
+            let mut remote_events: Vec<(ade_remote::EventKind, String)> = Vec::new();
+            for e in entries.iter().filter(|e| e.agent != AgentKind::Shell) {
+                let Some(prev) = self.prev_session_status.get(&e.id) else {
+                    continue;
+                };
+                if *prev == SessionStatus::Running
+                    && matches!(e.status, SessionStatus::Idle | SessionStatus::Finished)
+                {
+                    remote_events.push((ade_remote::EventKind::SessionFinished, e.id.clone()));
+                }
+                if *prev != SessionStatus::WaitingApproval
+                    && e.status == SessionStatus::WaitingApproval
+                {
+                    remote_events.push((ade_remote::EventKind::ApprovalNeeded, e.id.clone()));
+                }
+                if !matches!(*prev, SessionStatus::Error(_))
+                    && matches!(e.status, SessionStatus::Error(_))
+                {
+                    remote_events.push((ade_remote::EventKind::SessionError, e.id.clone()));
+                }
+            }
+            if let Some(hub) = &mut self.remote {
+                for (kind, id) in remote_events {
+                    hub.publish(kind, &id);
+                }
             }
         }
         // A session that went quiet while another one is in front stays highlighted in the
@@ -4963,8 +5137,22 @@ impl AppModel {
             }
             HitTarget::WindowClose => self.request_app_close(),
             HitTarget::ConfirmOk => {
+                let remote_action = self.take_remote_action();
                 self.ui.confirm = None;
-                if let Some((id, selected)) = self.pending_mcp_apply.take() {
+                if let Some(action) = remote_action {
+                    let now = crate::remote::now_ms();
+                    if let Some(hub) = &mut self.remote {
+                        match action {
+                            crate::remote::RemoteConfirm::ShowCode => {}
+                            crate::remote::RemoteConfirm::ApprovePairing => {
+                                hub.approve(now);
+                            }
+                            crate::remote::RemoteConfirm::Revoke(id) => hub.revoke(id),
+                        }
+                    }
+                    self.sync_ui();
+                    Effects::damage(DamageKind::Chrome)
+                } else if let Some((id, selected)) = self.pending_mcp_apply.take() {
                     let count = selected.len();
                     match self.restart_session_with_continue(id, Some(selected)) {
                         Ok(notice) => {
@@ -5018,7 +5206,17 @@ impl AppModel {
                 }
             }
             HitTarget::ConfirmCancel => {
+                let remote_action = self.take_remote_action();
                 self.ui.confirm = None;
+                if let Some(hub) = &mut self.remote {
+                    match remote_action {
+                        Some(crate::remote::RemoteConfirm::ApprovePairing) => {
+                            hub.deny(crate::remote::now_ms());
+                        }
+                        Some(crate::remote::RemoteConfirm::ShowCode) => hub.cancel_pairing(),
+                        _ => {}
+                    }
+                }
                 self.pending_termination = None;
                 self.pending_mcp_apply = None;
                 Effects::damage(DamageKind::Chrome)
@@ -5451,6 +5649,49 @@ impl AppModel {
                         });
                     }
                 }
+                Effects::damage(DamageKind::Chrome)
+            }
+            HitTarget::SettingsRemoteToggle => {
+                self.settings.remote_enabled = !self.settings.remote_enabled;
+                self.set_remote_enabled(self.settings.remote_enabled);
+                self.mark_state_dirty();
+                self.sync_ui();
+                Effects::damage(DamageKind::Chrome)
+            }
+            HitTarget::SettingsRemoteAction => {
+                let now = crate::remote::now_ms();
+                if let Some(hub) = &mut self.remote {
+                    if let Some((id, name, _)) = hub.paired_device() {
+                        self.pending_remote = Some(crate::remote::RemoteConfirm::Revoke(id));
+                        self.ui.confirm = Some(Confirm {
+                            title: REMOTE_REVOKE_TITLE.into(),
+                            body: format!("\"{name}\" artık bu bilgisayara bağlanamaz. Tekrar bağlamak için yeniden eşleştirmen gerekir."),
+                            ok: "Kaldır".into(),
+                            cancel: "Vazgeç".into(),
+                            destructive: true,
+                        });
+                    } else if hub.relay.pairing_active(now) {
+                        hub.cancel_pairing();
+                        if self.remote_confirm_is_open() {
+                            self.ui.confirm = None;
+                        }
+                        self.pending_remote = None;
+                    } else if hub.start_pairing(now)
+                        && let Some(code) = hub.code_text(now).map(str::to_owned)
+                    {
+                        self.pending_remote = Some(crate::remote::RemoteConfirm::ShowCode);
+                        self.ui.confirm = Some(Confirm {
+                            title: REMOTE_CODE_TITLE.into(),
+                            body: format!(
+                                "Telefondaki Miny uygulamasında şu kodu gir (2 dakika geçerli):\n\n{code}"
+                            ),
+                            ok: "Tamam".into(),
+                            cancel: "İptal".into(),
+                            destructive: false,
+                        });
+                    }
+                }
+                self.sync_ui();
                 Effects::damage(DamageKind::Chrome)
             }
             HitTarget::SettingsToggleFinishSound => {
@@ -6825,6 +7066,134 @@ mod tests {
         );
         assert!(shell > 5_000, "shell keeps the full history, got {shell}");
         model.manager.terminate_all();
+    }
+
+    #[test]
+    fn remote_hub_lists_sessions_and_gets_finish_events_only_when_enabled() {
+        use ade_remote::channel::{self, Direction, Kind};
+        use ade_remote::json::{self, Value};
+        use ade_remote::{Level, crypto};
+        use ade_usage::{ClaudeRuntimeStatus, ClaudeSessionState, UsageSnapshot};
+        use std::collections::BTreeMap;
+
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut model = AppModel::new(Arc::new(|| {}));
+        assert!(!model.remote_enabled());
+        assert!(model.remote_handle_wire("{}", 0).is_none());
+
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let args = vec!["/C".to_string(), "ping -n 20 127.0.0.1 >NUL".to_string()];
+        model.reduce(AppEvent::SpawnCustom {
+            agent: ProcessAgent::Claude,
+            cwd: cwd.clone(),
+            program: "cmd.exe".into(),
+            args: args.clone(),
+        });
+        let claude_id = model.active_session.unwrap();
+        let pid = model.manager.session(claude_id).unwrap().root_pid().unwrap();
+        model.reduce(AppEvent::SpawnCustom {
+            agent: ProcessAgent::Shell,
+            cwd,
+            program: "cmd.exe".into(),
+            args,
+        });
+
+        model.set_remote_enabled_at(true, None);
+        let key: [u8; 32] = crypto::random_array().unwrap();
+        let device = {
+            let hub = model.remote.as_mut().unwrap();
+            let id = hub.service.devices_mut().request_pairing("Test").unwrap();
+            assert!(hub.service.devices_mut().approve(id, Level::Observe));
+            hub.relay.add_device(id, key);
+            id
+        };
+        let mut clock = 1_800_000_000_000u64;
+        let mut call = |model: &mut AppModel, text: &str| -> Value {
+            clock += 10;
+            let env = channel::seal_message(&key, Kind::Message, Direction::ToDesktop, device, clock, text.as_bytes()).unwrap();
+            let wire = json::to_string(&Value::object(vec![
+                ("v", Value::uint(1)),
+                ("dev", Value::uint(device)),
+                ("m", Value::str(crypto::to_base64(&env))),
+            ]));
+            let reply = json::parse(&model.remote_handle_wire(&wire, clock + 1).unwrap(), 1 << 20).unwrap();
+            let env = crypto::from_base64(reply.get("m").unwrap().as_str().unwrap()).unwrap();
+            let payload = channel::open_message(&key, Kind::Message, Direction::ToPhone, device, &env, clock + 2, &mut channel::new_replay_guard()).unwrap();
+            json::parse(std::str::from_utf8(&payload).unwrap(), 1 << 20).unwrap()
+        };
+
+        // Only agent sessions are visible, never the plain shell.
+        let listed = call(&mut model, r#"{"v":1,"id":1,"op":"list"}"#);
+        let sessions = match listed.get("data").unwrap().get("sessions").unwrap() {
+            Value::Array(a) => a.clone(),
+            _ => panic!(),
+        };
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].get("id").and_then(Value::as_str), Some(claude_id.as_ui_id().as_str()));
+        assert_eq!(sessions[0].get("agent").and_then(Value::as_str), Some("claude"));
+
+        let snapshot = |status| {
+            let mut pids = BTreeMap::new();
+            pids.insert(pid, ClaudeSessionState { pid, status, status_updated_at_epoch: Some(1) });
+            UsageSnapshot { claude_pid_status: pids, ..UsageSnapshot::default() }
+        };
+        model.reduce(AppEvent::UsageUpdated(Box::new(snapshot(ClaudeRuntimeStatus::Busy))));
+        model.reduce(AppEvent::UsageUpdated(Box::new(snapshot(ClaudeRuntimeStatus::Idle))));
+        let events = call(&mut model, r#"{"v":1,"id":2,"op":"events"}"#);
+        let list = match events.get("data").unwrap().get("events").unwrap() {
+            Value::Array(a) => a.clone(),
+            _ => panic!(),
+        };
+        assert!(
+            list.iter().any(|e| e.get("event").and_then(Value::as_str) == Some("session-finished")
+                && e.get("session").and_then(Value::as_str) == Some(claude_id.as_ui_id().as_str())),
+            "a finished Claude session must reach the phone: {list:?}"
+        );
+        assert_eq!(model.take_remote_pushes(clock + 100).len(), 1, "the phone is also nudged once");
+
+        model.set_remote_enabled_at(false, None);
+        assert!(!model.remote_enabled());
+        assert!(model.remote_handle_wire("{}", 0).is_none());
+        model.manager.terminate_all();
+    }
+
+    #[test]
+    fn remote_settings_row_pairs_asks_and_removes_without_touching_other_dialogs() {
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut model = AppModel::new(Arc::new(|| {}));
+        model.set_remote_enabled_at(true, None);
+        let now = crate::remote::now_ms();
+        model.reduce_hit(HitTarget::SettingsRemoteAction, (0.0, 0.0));
+        assert!(model.remote.as_ref().unwrap().relay.pairing_active(now), "the button starts pairing");
+        let shown = model.ui.confirm.clone().expect("the code is shown in a dialog");
+        assert_eq!(shown.title, REMOTE_CODE_TITLE);
+        let code = model.remote.as_ref().unwrap().code_text(now).unwrap().to_owned();
+        assert!(shown.body.contains(&code), "the dialog shows the full code");
+        // Cancelling the dialog cancels the pairing; OK keeps it open for the phone.
+        model.reduce_hit(HitTarget::ConfirmCancel, (0.0, 0.0));
+        assert!(!model.remote.as_ref().unwrap().relay.pairing_active(now));
+        assert!(model.ui.confirm.is_none());
+        model.reduce_hit(HitTarget::SettingsRemoteAction, (0.0, 0.0));
+        model.reduce_hit(HitTarget::ConfirmOk, (0.0, 0.0));
+        assert!(model.remote.as_ref().unwrap().relay.pairing_active(now), "OK leaves the code valid");
+        assert!(model.ui.confirm.is_none());
+        model.reduce_hit(HitTarget::SettingsRemoteAction, (0.0, 0.0));
+        assert!(!model.remote.as_ref().unwrap().relay.pairing_active(now), "pressing İptal cancels it");
+
+        // A stale marker must never turn the quit confirm into a remote action.
+        model.pending_remote = Some(crate::remote::RemoteConfirm::Revoke(1));
+        model.ui.confirm = Some(Confirm {
+            title: "Çıkış".into(),
+            body: String::new(),
+            ok: "Çık".into(),
+            cancel: "Vazgeç".into(),
+            destructive: true,
+        });
+        assert_eq!(model.take_remote_action(), None);
+        assert_eq!(model.pending_remote, None);
+
+        model.set_remote_enabled_at(false, None);
+        assert!(model.remote.is_none());
     }
 
     #[test]

@@ -550,6 +550,12 @@ pub struct SettingsPanelData {
     pub tools_installed: [bool; 3],
     /// Play a short sound when an agent session finishes its work.
     pub finish_sound: bool,
+    /// Remote management from a paired phone is switched on.
+    pub remote_enabled: bool,
+    /// One-line status of the phone link, shown in the `Telefon` row.
+    pub remote_status: String,
+    /// Label of the row's action button (`Eşleştir`, `Kaldır`, ...); empty hides the button.
+    pub remote_action: String,
 }
 
 /// Complete live UI state needed to render the Miny main window and compute hit regions.

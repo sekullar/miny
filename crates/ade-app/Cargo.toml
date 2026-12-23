@@ -1,10 +1,11 @@
 ﻿[package]
 name = "ade-app"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 
 [dependencies]
 ade-core = { path = "../ade-core" }
+ade-remote = { path = "../ade-remote" }
 ade-sessions = { path = "../ade-sessions" }
 ade-state = { path = "../ade-state" }
 ade-term = { path = "../ade-term" }

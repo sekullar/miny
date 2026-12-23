@@ -658,6 +658,9 @@ mod tests {
             can_increase_scroll_speed: true,
             tools_installed: [true; 3],
             finish_sound: true,
+            remote_enabled: false,
+            remote_status: String::new(),
+            remote_action: String::new(),
         });
         let mut dl_set = DisplayList::default();
         let set_layout = crate::render_main_with_terminal(

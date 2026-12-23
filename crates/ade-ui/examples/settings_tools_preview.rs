@@ -30,6 +30,9 @@ fn main() {
         can_increase_scroll_speed: true,
         tools_installed: [true, false, false],
         finish_sound: true,
+        remote_enabled: true,
+        remote_status: "Kod: ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ23".into(),
+        remote_action: "İptal".into(),
     });
     let theme = Theme::for_color_theme(ColorTheme::Nane);
     let mut painter = CpuPainter::new(w as u32, h as u32, 1.0, &root);

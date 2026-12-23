@@ -1455,7 +1455,7 @@ pub fn draw_toast_animated(
 pub struct SettingsPanelLayout {
     pub card: Rect,
     pub group_headers: [(Rect, &'static str); 4],
-    pub rows: [Rect; 13],
+    pub rows: [Rect; 14],
     pub tool_btns: [Rect; 3],
     pub view_code: Rect,
     pub view_ministur: Rect,
@@ -1477,6 +1477,8 @@ pub struct SettingsPanelLayout {
     pub ram_inc: Rect,
     pub restore_toggle: Rect,
     pub finish_sound_toggle: Rect,
+    pub remote_action: Rect,
+    pub remote_toggle: Rect,
     pub close_btn: Rect,
 }
 
@@ -1488,7 +1490,7 @@ pub fn compute_settings_panel_layout(layout: &WindowLayout) -> SettingsPanelLayo
     let group_h = 18.0;
     let group_gap_above = 8.0;
     let group_gap_below = 4.0;
-    let row_h = 30.0;
+    let row_h = 28.0;
     let theme_row_h = 52.0;
     let row_gap = 4.0;
     // Group 0 (Görünüm): 3 rows (row 1 = theme_row_h) -> 2*34 + 56 + 2*4 = 132
@@ -1499,7 +1501,7 @@ pub fn compute_settings_panel_layout(layout: &WindowLayout) -> SettingsPanelLayo
         + (row_h * 2.0 + theme_row_h + row_gap * 2.0)
         + (row_h * 4.0 + row_gap * 3.0)
         + (row_h * 5.0 + row_gap * 4.0)
-        + row_h;
+        + (row_h * 2.0 + row_gap);
     let footer_h = 32.0;
     let desired_h = pad + header_h + 10.0 + groups_total_h + 12.0 + footer_h + pad;
 
@@ -1513,9 +1515,9 @@ pub fn compute_settings_panel_layout(layout: &WindowLayout) -> SettingsPanelLayo
         (Rect::default(), "Görünüm"),
         (Rect::default(), "Kota"),
         (Rect::default(), "Gelişmiş"),
-        (Rect::default(), "Araçlar"),
+        (Rect::default(), "Araçlar ve telefon"),
     ];
-    let mut rows = [Rect::default(); 13];
+    let mut rows = [Rect::default(); 14];
 
     // Group 0: Görünüm (rows 0, 1, 2)
     group_headers[0].0 = Rect::new(inner_x + 2.0, y, inner_w - 4.0, group_h);
@@ -1543,11 +1545,14 @@ pub fn compute_settings_panel_layout(layout: &WindowLayout) -> SettingsPanelLayo
         y += row_h + if idx < 4 { row_gap } else { 0.0 };
     }
 
-    // Group 3: Araçlar (row 12)
+    // Group 3: Araçlar ve telefon (rows 12, 13)
     y += group_gap_above;
     group_headers[3].0 = Rect::new(inner_x + 2.0, y, inner_w - 4.0, group_h);
     y += group_h + group_gap_below;
     rows[12] = Rect::new(inner_x, y, inner_w, row_h);
+    y += row_h + row_gap;
+    // Row 13: Telefon (uzaktan yönetim), in the same group
+    rows[13] = Rect::new(inner_x, y, inner_w, row_h);
 
     let ctrl_h = 26.0;
     let row_ctrl_y = |r: Rect| r.y + (r.h - ctrl_h) * 0.5;
@@ -1650,6 +1655,16 @@ pub fn compute_settings_panel_layout(layout: &WindowLayout) -> SettingsPanelLayo
         );
     }
 
+    // Row 13 (Telefon): [action button][toggle]
+    let remote_toggle = Rect::new(right_x - toggle_w, row_ctrl_y(rows[13]), toggle_w, ctrl_h);
+    let remote_action_w = 92.0;
+    let remote_action = Rect::new(
+        remote_toggle.x - 4.0 - remote_action_w,
+        row_ctrl_y(rows[13]),
+        remote_action_w,
+        ctrl_h,
+    );
+
     let close_w = 92.0;
     let close_y = card.y + card.h - pad - footer_h;
     let close_btn = Rect::new(inner_x + inner_w - close_w, close_y, close_w, footer_h);
@@ -1679,6 +1694,8 @@ pub fn compute_settings_panel_layout(layout: &WindowLayout) -> SettingsPanelLayo
         ram_inc,
         restore_toggle,
         finish_sound_toggle,
+        remote_action,
+        remote_toggle,
         close_btn,
     }
 }
@@ -1797,6 +1814,7 @@ pub fn draw_settings_panel_animated(
         "Açılışta oturumları geri yükle",
         "Bitiş sesi",
         "Kurulum ve giriş",
+        "Telefon",
     ];
 
     for (idx, row) in sl.rows.iter().enumerate() {
@@ -2314,6 +2332,64 @@ pub fn draw_settings_panel_animated(
         true,
         HitTarget::SettingsToggleFinishSound,
     );
+    draw_toggle(
+        sl.remote_toggle,
+        data.remote_enabled,
+        true,
+        HitTarget::SettingsRemoteToggle,
+    );
+
+    // Telefon: link status next to the label, and the action button (pair / remove).
+    let remote_row = sl.rows[13];
+    let status_x = remote_row.x + 12.0 + 118.0;
+    let status_right = if data.remote_action.is_empty() { sl.remote_toggle.x } else { sl.remote_action.x } - 8.0;
+    if !data.remote_status.is_empty() && status_right - status_x > 40.0 {
+        draw_text_centered(
+            dl,
+            painter,
+            &data.remote_status,
+            status_x,
+            remote_row.y,
+            remote_row.h,
+            FONT_SMALL,
+            FontFamily::Ui,
+            Weight::Regular,
+            c.text_soluk,
+            TextAlign::Left,
+            Some(status_right - status_x),
+        );
+    }
+    if !data.remote_action.is_empty() {
+        let target = HitTarget::SettingsRemoteAction;
+        let im = motion_of(motion, &target);
+        let vis = draw_interactive_surface(
+            dl,
+            theme,
+            sl.remote_action,
+            R_SMALL_BTN,
+            c.accent_nane_zemin,
+            c.accent_nane_zemin_arti,
+            c.press_yuzey,
+            c.accent_nane,
+            im,
+            0.0,
+            false,
+        );
+        draw_text_centered(
+            dl,
+            painter,
+            &data.remote_action,
+            vis.x + vis.w * 0.5,
+            vis.y,
+            vis.h,
+            FONT_SMALL,
+            FontFamily::Ui,
+            Weight::Bold,
+            c.accent_nane,
+            TextAlign::Center,
+            None,
+        );
+    }
 
     // Araçlar: [Claude · Kur|Giriş] [Codex · ...] [agy · ...]
     for (i, (name, rect)) in ["Claude", "Codex", "agy"].iter().zip(sl.tool_btns).enumerate() {

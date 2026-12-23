@@ -85,6 +85,8 @@ pub enum HitTarget {
     SettingsToggleRestore,
     /// Settings panel `"Bitiş sesi"` toggle.
     SettingsToggleFinishSound,
+    SettingsRemoteToggle,
+    SettingsRemoteAction,
     /// Settings panel terminal font scale step (`-1` decrease, `+1` increase).
     SettingsFontStep(i8),
     /// Settings panel `"Claude durum ve kota okuma"` toggle.
@@ -214,6 +216,10 @@ impl HitTarget {
                 .settings_panel
                 .as_ref()
                 .is_some_and(|s| s.claude_status_enabled),
+            HitTarget::SettingsRemoteAction => state
+                .settings_panel
+                .as_ref()
+                .is_some_and(|s| !s.remote_action.is_empty()),
             HitTarget::PickerBrowse => !state.picker.browse_open,
             _ => true,
         }
@@ -253,6 +259,8 @@ impl HitTarget {
             HitTarget::SettingsRamStep(1),
             HitTarget::SettingsToggleRestore,
             HitTarget::SettingsToggleFinishSound,
+            HitTarget::SettingsRemoteToggle,
+            HitTarget::SettingsRemoteAction,
             HitTarget::SettingsFontStep(1),
             HitTarget::SettingsToggleClaudeStatus,
             HitTarget::SettingsToggleClaudeProbe,
@@ -625,6 +633,10 @@ fn build_hit_map<M: TextMeasure>(
         map.push(sl.ram_inc, HitTarget::SettingsRamStep(1));
         map.push(sl.restore_toggle, HitTarget::SettingsToggleRestore);
         map.push(sl.finish_sound_toggle, HitTarget::SettingsToggleFinishSound);
+        map.push(sl.remote_toggle, HitTarget::SettingsRemoteToggle);
+        if state.settings_panel.as_ref().is_some_and(|s| !s.remote_action.is_empty()) {
+            map.push(sl.remote_action, HitTarget::SettingsRemoteAction);
+        }
         map.push(sl.font_dec, HitTarget::SettingsFontStep(-1));
         map.push(sl.font_inc, HitTarget::SettingsFontStep(1));
         map.push(

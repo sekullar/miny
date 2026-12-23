@@ -161,6 +161,9 @@ fn generate_modal_centering_proofs(root: &Path) {
         can_increase_scroll_speed: true,
         tools_installed: [true; 3],
         finish_sound: true,
+        remote_enabled: false,
+        remote_status: String::new(),
+        remote_action: String::new(),
     });
 
     let mut mcp_state = ade_ui::sample::ui_state_code();
@@ -664,6 +667,9 @@ fn generate_all_theme_pngs(root: &Path) {
             can_increase_scroll_speed: true,
             tools_installed: [true; 3],
             finish_sound: true,
+            remote_enabled: false,
+            remote_status: String::new(),
+            remote_action: String::new(),
         });
         render_state_png(
             root,

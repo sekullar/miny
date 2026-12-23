@@ -5,6 +5,7 @@ mod folder_path;
 mod folder_picker;
 mod ministur_parse;
 mod model;
+mod remote;
 mod claude_screen;
 mod console;
 mod sound;
@@ -68,6 +69,7 @@ enum Wake {
     FolderPicked(folder_picker::FolderPickOutcome),
     UpdateCheck(Result<Option<updater::UpdateOffer>, String>),
     UpdateStaged(Result<(), String>),
+    Remote(remote::RemoteWake),
 }
 
 #[cfg(test)]
@@ -78,6 +80,8 @@ struct App {
     wake_pending: Arc<AtomicBool>,
     agy_refresh_in_flight: Arc<AtomicBool>,
     claude_probe_in_flight: Arc<AtomicBool>,
+    /// Phoneix bridge threads; only exists while remote management is switched on.
+    remote_runtime: Option<remote::Runtime>,
     last_auto_quota: Instant,
     auto_quota_failures: u32,
     folder_dialog_in_flight: Arc<AtomicBool>,
@@ -739,7 +743,26 @@ impl App {
         if self.model.take_sound_request() {
             sound::play_finished();
         }
+        self.sync_remote_runtime();
         effects
+    }
+
+    /// Start or stop the Phoneix bridge threads to match the setting, and push pending hints.
+    fn sync_remote_runtime(&mut self) {
+        let wanted = self.model.remote_enabled();
+        if wanted && self.remote_runtime.is_none() {
+            let proxy = self.proxy.clone();
+            self.remote_runtime = Some(remote::Runtime::start(Arc::new(move |wake| {
+                let _ = proxy.send_event(Wake::Remote(wake));
+            })));
+        } else if !wanted {
+            self.remote_runtime = None;
+        }
+        if let Some(runtime) = &self.remote_runtime {
+            for wire in self.model.take_remote_pushes(remote::now_ms()) {
+                runtime.push(wire);
+            }
+        }
     }
 
     fn paste(&mut self, el: &ActiveEventLoop) {
@@ -1475,6 +1498,20 @@ impl ApplicationHandler<Wake> for App {
             Wake::UpdateStaged(result) => {
                 let _ = self.dispatch(AppEvent::UpdateStaged(result), el);
             }
+            Wake::Remote(remote::RemoteWake::Link(link)) => {
+                self.model.remote_set_link(link);
+                self.request_redraw(DamageKind::Chrome);
+            }
+            Wake::Remote(remote::RemoteWake::Message(message)) => {
+                let reply = self.model.remote_handle_wire(&message.data, remote::now_ms());
+                if let (Some(reply), true, Some(runtime)) =
+                    (reply, message.wants_reply, &self.remote_runtime)
+                {
+                    runtime.reply(message.id, reply);
+                }
+                self.sync_remote_runtime();
+                self.request_redraw(DamageKind::Chrome);
+            }
         }
     }
 
@@ -1485,6 +1522,7 @@ impl ApplicationHandler<Wake> for App {
         if self.model.take_sound_request() {
             sound::play_finished();
         }
+        self.sync_remote_runtime();
         let dt = now
             .saturating_duration_since(self.last_motion_tick)
             .as_secs_f32()
@@ -2056,6 +2094,7 @@ fn main() {
         model.apply_persisted_state(saved);
     }
     model.clean_exit_previous = false;
+    model.set_remote_enabled(model.settings.remote_enabled);
     let mut usage_tracker = LocalUsageTracker::from_defaults();
     if let Some(ref saved) = startup_state
         && let Some(ref cache) = saved.quota_cache
@@ -2076,6 +2115,7 @@ fn main() {
         wake_pending,
         agy_refresh_in_flight: Arc::new(AtomicBool::new(false)),
         claude_probe_in_flight: Arc::new(AtomicBool::new(false)),
+        remote_runtime: None,
         last_auto_quota: Instant::now(),
         auto_quota_failures: 0,
         folder_dialog_in_flight: Arc::new(AtomicBool::new(false)),
@@ -2417,6 +2457,9 @@ fn run_headless_tab_switch_benchmark(label: &str) -> Result<(), String> {
             can_increase_scroll_speed: true,
             tools_installed: [true; 3],
             finish_sound: true,
+            remote_enabled: false,
+            remote_status: String::new(),
+            remote_action: String::new(),
         });
         model.sync_motion_layout(&layout);
         let mut modal_ms = Vec::new();

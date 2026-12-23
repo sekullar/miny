@@ -226,6 +226,8 @@ pub struct AppSettings {
     pub quota_display_mode: PersistedQuotaDisplayMode,
     /// (12) Play a short system sound when an agent session finishes its work (default: on).
     pub finish_sound: bool,
+    /// (13) Remote management from a paired phone (default: off; nothing runs while off).
+    pub remote_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -243,6 +245,7 @@ impl Default for AppSettings {
             claude_probe_without_message: true,
             quota_display_mode: PersistedQuotaDisplayMode::Used,
             finish_sound: true,
+            remote_enabled: false,
         }
     }
 }
@@ -728,6 +731,10 @@ pub fn serialize_state(state: &AppState) -> String {
         st.finish_sound
     ));
     out.push_str(&format!(
+        "    \"remote_enabled\": {},\n",
+        st.remote_enabled
+    ));
+    out.push_str(&format!(
         "    \"scroll_speed_pct\": {},\n",
         snap_scroll_speed_pct(st.scroll_speed_pct)
     ));
@@ -1135,6 +1142,12 @@ pub fn deserialize_state(input: &str) -> Result<AppState, StateError> {
                     Some("finish_sound") => {
                         if let Some(b) = ssc.read_bool_or_skip(2)? {
                             settings.finish_sound = b;
+                        }
+                        Ok(true)
+                    }
+                    Some("remote_enabled") => {
+                        if let Some(b) = ssc.read_bool_or_skip(2)? {
+                            settings.remote_enabled = b;
                         }
                         Ok(true)
                     }
