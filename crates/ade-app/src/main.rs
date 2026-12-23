@@ -735,6 +735,10 @@ impl App {
     fn dispatch(&mut self, event: AppEvent, el: &ActiveEventLoop) -> Effects {
         let effects = self.model.reduce(event);
         self.apply_effects(effects.clone(), el);
+        // A finished session rings right away, not at the next event-loop wake-up.
+        if self.model.take_sound_request() {
+            sound::play_finished();
+        }
         effects
     }
 
