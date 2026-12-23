@@ -139,6 +139,16 @@ fn compute_ministur_scroll_metrics_with<M: TextMeasure>(
     (stream_rect, metrics)
 }
 
+/// Text zoom of the stream, kept in a range where the layout stays sane.
+fn stream_zoom(data: &MinisturData) -> f32 {
+    if data.zoom.is_finite() { data.zoom.clamp(0.7, 1.8) } else { 1.0 }
+}
+
+/// Map a rect laid out in virtual pixels around `origin` to real pixels.
+fn zoom_rect(r: Rect, origin: (f32, f32), z: f32) -> Rect {
+    Rect::new(origin.0 + (r.x - origin.0) * z, origin.1 + (r.y - origin.1) * z, r.w * z, r.h * z)
+}
+
 fn compute_stream_layout<M: TextMeasure>(
     measurer: &mut M,
     content_rect: Rect,
@@ -162,12 +172,14 @@ fn compute_stream_layout<M: TextMeasure>(
         (usable_h - strip_h).max(24.0),
     );
 
+    // Zoomed text: measure in "virtual" pixels (column `1/z` as wide), report real pixels.
+    let z = stream_zoom(data);
     let mut heights: Vec<f32> = Vec::with_capacity(data.blocks.len());
     for block in &data.blocks {
-        heights.push(measure_block_height(measurer, col_w, block));
+        heights.push(measure_block_height(measurer, col_w / z, block) * z);
     }
 
-    let gap = 12.0_f32;
+    let gap = 12.0_f32 * z;
     let blocks_sum: f32 = heights.iter().sum();
     let count = data.blocks.len();
     let total_h = blocks_sum + if count > 1 { gap * ((count - 1) as f32) } else { 0.0 };
@@ -198,9 +210,13 @@ pub(crate) fn compute_ministur_hit_rects<M: TextMeasure>(
 
     let mut tool_rows = Vec::new();
     let mut approval = None;
+    let z = stream_zoom(data);
+    let col_w_v = col_w / z;
 
     for (block, h) in data.blocks.iter().zip(heights.iter()) {
+        // Real rect (visibility) and virtual rect (what the block was laid out in).
         let block_rect = Rect::new(col_x, y, col_w, *h);
+        let block_rect_v = Rect::new(col_x, y, col_w_v, *h / z);
         let visible = block_rect.y + block_rect.h > stream_rect.y
             && block_rect.y < stream_rect.y + stream_rect.h;
         if visible {
@@ -210,7 +226,7 @@ pub(crate) fn compute_ministur_hit_rects<M: TextMeasure>(
                     for row in rows {
                         let has_detail = row.detail.as_deref().is_some_and(|d| !d.trim().is_empty());
                         if has_detail {
-                            let hit_r = Rect::new(col_x, ry, col_w, 28.0);
+                            let hit_r = zoom_rect(Rect::new(col_x, ry, col_w_v, 28.0), (col_x, y), z);
                             if hit_r.y + hit_r.h > stream_rect.y
                                 && hit_r.y < stream_rect.y + stream_rect.h
                             {
@@ -219,7 +235,7 @@ pub(crate) fn compute_ministur_hit_rects<M: TextMeasure>(
                         }
                         ry += measure_tool_row_height(
                             measurer,
-                            col_w,
+                            col_w_v,
                             row.detail.as_deref(),
                             row.expanded,
                         ) + 4.0;
@@ -232,14 +248,16 @@ pub(crate) fn compute_ministur_hit_rects<M: TextMeasure>(
                     deny_btn,
                     ..
                 } => {
-                    approval = Some(compute_approval_button_rects(
+                    let (a, b, c) = compute_approval_button_rects(
                         measurer,
-                        block_rect,
+                        block_rect_v,
                         description,
                         allow_btn,
                         always_btn,
                         deny_btn,
-                    ));
+                    );
+                    let origin = (col_x, y);
+                    approval = Some((zoom_rect(a, origin, z), zoom_rect(b, origin, z), zoom_rect(c, origin, z)));
                 }
                 _ => {}
             }
@@ -408,16 +426,21 @@ pub fn draw_ministur_view_animated_with_scroll(
         y += (1.0 - reveal) * 10.0;
 
         dl.push(Command::PushClip(stream_rect));
+        let z = stream_zoom(data);
         for (block, h) in data.blocks.iter().zip(heights.iter()) {
             if y + *h >= stream_rect.y && y <= stream_rect.y + stream_rect.h {
+                // Drawn in virtual pixels, then scaled about the block's top-left corner.
+                let start = dl.commands.len();
                 draw_block(
                     dl,
                     painter,
                     theme,
-                    Rect::new(col_x, y, col_w, *h),
+                    Rect::new(col_x, y, col_w / z, *h / z),
                     block,
                     motion,
                 );
+                crate::motion::PopupTransform { scale: z, offset_y: 0.0, opacity: 1.0 }
+                    .apply_to_display_list(dl, start, Rect::new(col_x, y, 0.0, 0.0));
             }
             y += *h + gap;
         }
@@ -1087,4 +1110,42 @@ fn draw_ministur_composer(
         TextAlign::Center,
         None,
     );
+}
+
+#[cfg(test)]
+mod zoom_tests {
+    use super::*;
+    use crate::sample::ministur_main;
+
+    #[test]
+    fn bigger_text_makes_the_stream_taller_and_keeps_hit_targets_on_their_blocks() {
+        let content = Rect::new(300.0, 60.0, 900.0, 560.0);
+        let input = Rect::new(300.0, 630.0, 900.0, 80.0);
+        let mut normal = ministur_main();
+        normal.zoom = 1.0;
+        let mut big = ministur_main();
+        big.zoom = 1.4;
+
+        let (_, m1) = compute_ministur_scroll_metrics_approx(content, &normal, None);
+        let (_, m2) = compute_ministur_scroll_metrics_approx(content, &big, None);
+        assert!(m2.total > m1.total * 1.2, "{} vs {}", m2.total, m1.total);
+
+        // The approval buttons stay inside the stream column and keep a sane size.
+        let mut approx = crate::layout::ApproxMeasure;
+        let rects = compute_ministur_hit_rects(&mut approx, content, input, &big, None, None);
+        if let Some((allow, always, deny)) = rects.approval {
+            for r in [allow, always, deny] {
+                assert!(r.w > 40.0 && r.h > 30.0 && r.x >= content.x, "{r:?}");
+            }
+            assert!(allow.x < always.x && always.x < deny.x);
+            let base = compute_ministur_hit_rects(&mut crate::layout::ApproxMeasure, content, input, &normal, None, None);
+            if let Some((a1, _, _)) = base.approval {
+                assert!(allow.h > a1.h * 1.2, "buttons scale with the text");
+            }
+        }
+        // Garbage zoom values are tamed instead of breaking the layout.
+        let mut weird = ministur_main();
+        weird.zoom = f32::NAN;
+        assert!(compute_ministur_scroll_metrics_approx(content, &weird, None).1.total.is_finite());
+    }
 }

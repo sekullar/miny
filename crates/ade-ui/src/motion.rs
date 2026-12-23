@@ -2595,6 +2595,7 @@ mod tests {
         let mut ui = crate::sample::ui_state_code();
         ui.view_mode = ViewMode::Ministur;
         ui.content = MainContent::Ministur(MinisturData {
+            zoom: 1.0,
             session_meta: None,
             notices: Vec::new(),
             empty_state: Some(MinisturEmptyState {

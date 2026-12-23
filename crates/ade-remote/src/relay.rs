@@ -243,7 +243,7 @@ impl Relay {
     pub fn handle(
         &mut self,
         service: &mut Service,
-        backend: &dyn Backend,
+        backend: &mut dyn Backend,
         wire: &str,
         now_ms: u64,
     ) -> String {
@@ -403,7 +403,7 @@ mod tests {
                 ram_bytes: None,
             }]
         }
-        fn snapshot(&self, _s: &str, _m: usize) -> Option<Value> {
+        fn snapshot(&mut self, _s: &str, _m: usize) -> Option<Value> {
             None
         }
     }
@@ -448,7 +448,7 @@ mod tests {
         let (mut relay, mut service, device, key) = setup();
         let wire_in = phone_sends(&key, device, NOW, r#"{"v":1,"id":7,"op":"list"}"#);
         assert!(!wire_in.contains("list"), "the request must not travel in the clear");
-        let reply = relay.handle(&mut service, &Fake, &wire_in, NOW + 10);
+        let reply = relay.handle(&mut service, &mut Fake, &wire_in, NOW + 10);
         assert!(!reply.contains("Ilk"), "the answer must not travel in the clear either");
         let answer = phone_reads(&key, device, NOW + 20, &reply).unwrap();
         assert_eq!(answer.get("ok").and_then(Value::as_bool), Some(true));
@@ -459,9 +459,9 @@ mod tests {
     fn unknown_devices_and_garbage_get_generic_errors() {
         let (mut relay, mut service, device, key) = setup();
         let stranger = phone_sends(&key, device + 1, NOW, r#"{"v":1,"id":1,"op":"list"}"#);
-        assert_eq!(phone_reads(&key, device, NOW, &relay.handle(&mut service, &Fake, &stranger, NOW)), Err("not-paired".into()));
+        assert_eq!(phone_reads(&key, device, NOW, &relay.handle(&mut service, &mut Fake, &stranger, NOW)), Err("not-paired".into()));
         for garbage in ["", "kirik", r#"{"v":2,"dev":1,"m":"AAAA"}"#, r#"{"v":1,"dev":"x","m":"AAAA"}"#, r#"{"v":1,"dev":1,"m":"***"}"#] {
-            let r = relay.handle(&mut service, &Fake, garbage, NOW);
+            let r = relay.handle(&mut service, &mut Fake, garbage, NOW);
             assert!(r.contains("err"), "{garbage:?} -> {r}");
         }
     }
@@ -472,31 +472,31 @@ mod tests {
         let other: Key = crypto::random_array().unwrap();
         for i in 0..MAX_FAILURES {
             let w = phone_sends(&other, device, NOW + u64::from(i), r#"{"v":1,"id":1,"op":"list"}"#);
-            assert_eq!(phone_reads(&key, device, NOW, &relay.handle(&mut service, &Fake, &w, NOW + 100)), Err("rejected".into()));
+            assert_eq!(phone_reads(&key, device, NOW, &relay.handle(&mut service, &mut Fake, &w, NOW + 100)), Err("rejected".into()));
         }
         // Even the real phone is refused while locked ...
         let good = phone_sends(&key, device, NOW + 200, r#"{"v":1,"id":2,"op":"list"}"#);
-        assert_eq!(phone_reads(&key, device, NOW, &relay.handle(&mut service, &Fake, &good, NOW + 200)), Err("locked".into()));
+        assert_eq!(phone_reads(&key, device, NOW, &relay.handle(&mut service, &mut Fake, &good, NOW + 200)), Err("locked".into()));
         // ... and works again once the lock has passed.
         let later = NOW + LOCK_MS + 1_000;
         let good = phone_sends(&key, device, later, r#"{"v":1,"id":3,"op":"list"}"#);
-        assert!(phone_reads(&key, device, later, &relay.handle(&mut service, &Fake, &good, later)).is_ok());
+        assert!(phone_reads(&key, device, later, &relay.handle(&mut service, &mut Fake, &good, later)).is_ok());
     }
 
     #[test]
     fn a_replayed_request_is_not_answered_twice() {
         let (mut relay, mut service, device, key) = setup();
         let w = phone_sends(&key, device, NOW, r#"{"v":1,"id":1,"op":"list"}"#);
-        assert!(phone_reads(&key, device, NOW, &relay.handle(&mut service, &Fake, &w, NOW)).is_ok());
-        assert_eq!(phone_reads(&key, device, NOW, &relay.handle(&mut service, &Fake, &w, NOW + 5)), Err("rejected".into()));
+        assert!(phone_reads(&key, device, NOW, &relay.handle(&mut service, &mut Fake, &w, NOW)).is_ok());
+        assert_eq!(phone_reads(&key, device, NOW, &relay.handle(&mut service, &mut Fake, &w, NOW + 5)), Err("rejected".into()));
     }
 
     #[test]
     fn a_response_cannot_be_replayed_back_as_a_request() {
         let (mut relay, mut service, device, key) = setup();
         let w = phone_sends(&key, device, NOW, r#"{"v":1,"id":1,"op":"list"}"#);
-        let reply = relay.handle(&mut service, &Fake, &w, NOW);
-        assert_eq!(phone_reads(&key, device, NOW, &relay.handle(&mut service, &Fake, &reply, NOW + 1)), Err("rejected".into()));
+        let reply = relay.handle(&mut service, &mut Fake, &w, NOW);
+        assert_eq!(phone_reads(&key, device, NOW, &relay.handle(&mut service, &mut Fake, &reply, NOW + 1)), Err("rejected".into()));
     }
 
     #[test]
@@ -507,7 +507,7 @@ mod tests {
         relay.remove_device(device);
         assert!(relay.seal_for(device, "x", NOW).is_none());
         let w = phone_sends(&key, device, NOW + 1, r#"{"v":1,"id":1,"op":"list"}"#);
-        assert_eq!(phone_reads(&key, device, NOW, &relay.handle(&mut service, &Fake, &w, NOW + 1)), Err("not-paired".into()));
+        assert_eq!(phone_reads(&key, device, NOW, &relay.handle(&mut service, &mut Fake, &w, NOW + 1)), Err("not-paired".into()));
     }
 
     #[test]
@@ -515,7 +515,7 @@ mod tests {
         let (mut relay, mut service, device, key) = setup();
         service.revoke(device);
         let w = phone_sends(&key, device, NOW, r#"{"v":1,"id":1,"op":"list"}"#);
-        let answer = phone_reads(&key, device, NOW, &relay.handle(&mut service, &Fake, &w, NOW)).unwrap();
+        let answer = phone_reads(&key, device, NOW, &relay.handle(&mut service, &mut Fake, &w, NOW)).unwrap();
         assert_eq!(answer.get("ok").and_then(Value::as_bool), Some(false));
     }
 
@@ -563,19 +563,19 @@ mod tests {
 
         let hello = pair_send(&pk, NOW + 1, r#"{"op":"hello","name":"Galaxy A36"}"#);
         assert!(!hello.contains("Galaxy"));
-        let reply = pair_read(&pk, NOW + 2, &relay.handle(&mut service, &Fake, &hello, NOW + 2)).unwrap();
+        let reply = pair_read(&pk, NOW + 2, &relay.handle(&mut service, &mut Fake, &hello, NOW + 2)).unwrap();
         assert_eq!(state_of(&reply), "pending");
         assert_eq!(relay.pairing_request(NOW + 3).unwrap().name, "Galaxy A36");
 
         // Still pending, and no key in the answer, until the user decides.
         let again = pair_send(&pk, NOW + 4, r#"{"op":"status"}"#);
-        let reply = pair_read(&pk, NOW + 5, &relay.handle(&mut service, &Fake, &again, NOW + 5)).unwrap();
+        let reply = pair_read(&pk, NOW + 5, &relay.handle(&mut service, &mut Fake, &again, NOW + 5)).unwrap();
         assert_eq!(state_of(&reply), "pending");
         assert!(reply.get("key").is_none());
 
         let (device, device_key) = relay.approve_pairing(&mut service, Level::Observe, NOW + 6).unwrap();
         let again = pair_send(&pk, NOW + 7, r#"{"op":"status"}"#);
-        let reply = pair_read(&pk, NOW + 8, &relay.handle(&mut service, &Fake, &again, NOW + 8)).unwrap();
+        let reply = pair_read(&pk, NOW + 8, &relay.handle(&mut service, &mut Fake, &again, NOW + 8)).unwrap();
         assert_eq!(state_of(&reply), "approved");
         assert_eq!(reply.get("device").and_then(Value::as_u64), Some(device));
         assert_eq!(reply.get("level").and_then(Value::as_str), Some("observe"));
@@ -584,11 +584,11 @@ mod tests {
 
         // The phone now talks with the device key, which completes the handshake.
         let w = phone_sends(&key, device, NOW + 10, r#"{"v":1,"id":1,"op":"list"}"#);
-        let answer = phone_reads(&key, device, NOW + 11, &relay.handle(&mut service, &Fake, &w, NOW + 11)).unwrap();
+        let answer = phone_reads(&key, device, NOW + 11, &relay.handle(&mut service, &mut Fake, &w, NOW + 11)).unwrap();
         assert_eq!(answer.get("ok").and_then(Value::as_bool), Some(true));
         assert!(!relay.pairing_active(NOW + 12), "the code is spent");
         let late = pair_send(&pk, NOW + 13, r#"{"op":"status"}"#);
-        assert_eq!(pair_read(&pk, NOW + 14, &relay.handle(&mut service, &Fake, &late, NOW + 14)), Err("no-pairing".into()));
+        assert_eq!(pair_read(&pk, NOW + 14, &relay.handle(&mut service, &mut Fake, &late, NOW + 14)), Err("no-pairing".into()));
     }
 
     #[test]
@@ -597,11 +597,11 @@ mod tests {
         let mut relay = Relay::new();
         let pk = phone_pairing_key(&relay.start_pairing(NOW).unwrap());
         let hello = pair_send(&pk, NOW + 1, r#"{"name":"Yabanci"}"#);
-        relay.handle(&mut service, &Fake, &hello, NOW + 1);
+        relay.handle(&mut service, &mut Fake, &hello, NOW + 1);
         let id = relay.pairing_request(NOW + 2).unwrap().device;
         relay.deny_pairing(&mut service, NOW + 3);
         let again = pair_send(&pk, NOW + 4, r#"{"op":"status"}"#);
-        let reply = pair_read(&pk, NOW + 5, &relay.handle(&mut service, &Fake, &again, NOW + 5)).unwrap();
+        let reply = pair_read(&pk, NOW + 5, &relay.handle(&mut service, &mut Fake, &again, NOW + 5)).unwrap();
         assert_eq!(state_of(&reply), "denied");
         assert!(reply.get("key").is_none());
         assert!(service.devices().level_of(id).is_none());
@@ -617,12 +617,12 @@ mod tests {
         let wrong = phone_pairing_key(&format_code(&crypto::random_array().unwrap()));
         for i in 0..PAIRING_MAX_FAILURES {
             let w = pair_send(&wrong, NOW + u64::from(i), r#"{"name":"x"}"#);
-            assert_eq!(pair_read(&wrong, NOW, &relay.handle(&mut service, &Fake, &w, NOW + 10)), Err("rejected".into()));
+            assert_eq!(pair_read(&wrong, NOW, &relay.handle(&mut service, &mut Fake, &w, NOW + 10)), Err("rejected".into()));
         }
         // Even the right code no longer works: a new one has to be started.
         let pk = phone_pairing_key(&code);
         let w = pair_send(&pk, NOW + 100, r#"{"name":"Telefon"}"#);
-        assert_eq!(pair_read(&pk, NOW, &relay.handle(&mut service, &Fake, &w, NOW + 100)), Err("no-pairing".into()));
+        assert_eq!(pair_read(&pk, NOW, &relay.handle(&mut service, &mut Fake, &w, NOW + 100)), Err("no-pairing".into()));
         assert!(service.devices().devices().is_empty());
     }
 
@@ -635,11 +635,11 @@ mod tests {
         assert_ne!(old, new);
         let pk_old = phone_pairing_key(&old);
         let w = pair_send(&pk_old, NOW + 2, r#"{"name":"x"}"#);
-        assert_eq!(pair_read(&pk_old, NOW, &relay.handle(&mut service, &Fake, &w, NOW + 2)), Err("rejected".into()), "the replaced code is dead");
+        assert_eq!(pair_read(&pk_old, NOW, &relay.handle(&mut service, &mut Fake, &w, NOW + 2)), Err("rejected".into()), "the replaced code is dead");
         let pk = phone_pairing_key(&new);
         let late = NOW + PAIRING_TTL_MS + 5_000;
         let w = pair_send(&pk, late, r#"{"name":"x"}"#);
-        assert_eq!(pair_read(&pk, late, &relay.handle(&mut service, &Fake, &w, late)), Err("no-pairing".into()));
+        assert_eq!(pair_read(&pk, late, &relay.handle(&mut service, &mut Fake, &w, late)), Err("no-pairing".into()));
         assert!(!relay.pairing_active(late));
     }
 
@@ -648,7 +648,7 @@ mod tests {
         let (mut relay, mut service, device, key) = setup();
         assert!(relay.revoke_device(&mut service, device));
         let w = phone_sends(&key, device, NOW, r#"{"v":1,"id":1,"op":"list"}"#);
-        assert_eq!(phone_reads(&key, device, NOW, &relay.handle(&mut service, &Fake, &w, NOW)), Err("not-paired".into()));
+        assert_eq!(phone_reads(&key, device, NOW, &relay.handle(&mut service, &mut Fake, &w, NOW)), Err("not-paired".into()));
         assert!(service.devices().level_of(device).is_none());
     }
 
@@ -703,7 +703,7 @@ mod tests {
         let hello_text = br#"{"op":"hello","name":"Galaxy"}"#;
         let pk = phone_pairing_key(&code);
         let wire_in = pair_send(&pk, NOW + 1, std::str::from_utf8(hello_text).unwrap());
-        let reply = pair_read(&pk, NOW + 2, &relay.handle(&mut service, &Fake, &wire_in, NOW + 2)).unwrap();
+        let reply = pair_read(&pk, NOW + 2, &relay.handle(&mut service, &mut Fake, &wire_in, NOW + 2)).unwrap();
         assert_eq!(state_of(&reply), "pending");
     }
 }

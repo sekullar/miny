@@ -406,6 +406,8 @@ struct TranscriptSlot {
     tail: Option<ade_transcript::TranscriptTail>,
     next_resolve: Instant,
     last_refresh: Instant,
+    /// When older history was last loaded (at most one step per second and a half).
+    last_extend: Option<Instant>,
     loaded: bool,
     /// Blocks built from the last snapshot; rebuilt only when the transcript or the expanded
     /// rows change, so typing does not re-run Markdown parsing for the whole stream.
@@ -541,6 +543,33 @@ pub fn from_ui_color_theme(theme: ColorTheme) -> PersistedColorTheme {
 const REMOTE_PAIR_TITLE: &str = "Telefon eşleşmek istiyor";
 const REMOTE_REVOKE_TITLE: &str = "Telefonu kaldır?";
 const REMOTE_CODE_TITLE: &str = "Telefonu eşleştir";
+
+/// The app model as seen by the remote service.
+struct RemoteBridge<'a> {
+    model: &'a mut AppModel,
+    sessions: Vec<ade_remote::SessionInfo>,
+}
+
+impl ade_remote::Backend for RemoteBridge<'_> {
+    fn sessions(&self) -> Vec<ade_remote::SessionInfo> {
+        self.sessions.clone()
+    }
+
+    fn snapshot(&mut self, session: &str, max_bytes: usize) -> Option<ade_remote::json::Value> {
+        if !self.sessions.iter().any(|s| s.id == session) {
+            return None;
+        }
+        self.model.remote_snapshot(session, max_bytes)
+    }
+
+    fn send_message(&mut self, session: &str, text: &str) -> Result<(), ade_remote::RemoteError> {
+        self.model.remote_submit(session, text)
+    }
+
+    fn decide(&mut self, session: &str, decision: ade_remote::Decision) -> Result<(), ade_remote::RemoteError> {
+        self.model.remote_decide(session, decision)
+    }
+}
 
 /// What remote devices see of the sessions. Plain shells are not exposed.
 fn remote_session_info(entry: &SessionEntry) -> Option<ade_remote::SessionInfo> {
@@ -2250,8 +2279,13 @@ impl AppModel {
     pub fn remote_handle_wire(&mut self, wire: &str, now_ms: u64) -> Option<String> {
         let sessions: Vec<ade_remote::SessionInfo> =
             self.ui.sessions.iter().filter_map(remote_session_info).collect();
-        let hub = self.remote.as_mut()?;
-        let reply = hub.handle_wire(sessions, wire, now_ms);
+        // The hub is taken out while it runs so the backend may use the whole model.
+        let mut hub = self.remote.take()?;
+        let reply = {
+            let mut backend = RemoteBridge { model: self, sessions };
+            hub.handle_wire(&mut backend, wire, now_ms)
+        };
+        self.remote = Some(hub);
         self.sync_remote_prompt(now_ms);
         Some(reply)
     }
@@ -2291,7 +2325,7 @@ impl AppModel {
         self.ui.confirm = Some(Confirm {
             title: REMOTE_PAIR_TITLE.into(),
             body: format!(
-                "\"{}\" bu bilgisayardaki oturumları görmek istiyor (yalnızca izleme: oturum listesi ve bitti bildirimleri). Telefon kodu sen verdiysen onayla.",
+                "\"{}\" bu bilgisayardaki Claude, Codex ve agy oturumlarını görmek, onlara mesaj göndermek ve izin isteklerini yanıtlamak istiyor. Bu, telefona bilgisayarında iş yaptırma yetkisi verir. Kodu sen girdiysen onayla.",
                 request.name
             ),
             ok: "Onayla".into(),
@@ -2547,14 +2581,8 @@ impl AppModel {
         earliest
     }
 
-    /// Transcript-backed Ministür blocks for a Claude session, or `None` to fall back to the
-    /// terminal parser. Opens only the active session's own transcript, in memory only.
-    fn transcript_blocks_for(
-        &mut self,
-        sid: SessionId,
-        root_pid: Option<u32>,
-        expanded: &HashSet<usize>,
-    ) -> Option<Vec<MinisturBlock>> {
+    /// The session's transcript slot, resolved and refreshed, once it has items.
+    fn transcript_slot(&mut self, sid: SessionId, root_pid: Option<u32>) -> Option<&mut TranscriptSlot> {
         if std::env::var_os("MINY_NO_TRANSCRIPT").is_some() {
             return None;
         }
@@ -2566,6 +2594,7 @@ impl AppModel {
                 tail: None,
                 next_resolve: now,
                 last_refresh: now,
+                last_extend: None,
                 loaded: false,
                 cached_blocks: Vec::new(),
                 cached_expanded: Vec::new(),
@@ -2603,6 +2632,19 @@ impl AppModel {
         if tail.items().is_empty() {
             return None;
         }
+        Some(slot)
+    }
+
+    /// Transcript-backed Ministür blocks for a Claude session, or `None` to fall back to the
+    /// terminal parser. Opens only the active session's own transcript, in memory only.
+    fn transcript_blocks_for(
+        &mut self,
+        sid: SessionId,
+        root_pid: Option<u32>,
+        expanded: &HashSet<usize>,
+    ) -> Option<Vec<MinisturBlock>> {
+        let slot = self.transcript_slot(sid, root_pid)?;
+        let tail = slot.tail.as_ref()?;
         let mut expanded_sorted: Vec<usize> = expanded.iter().copied().collect();
         expanded_sorted.sort_unstable();
         if !slot.cache_valid || slot.cached_expanded != expanded_sorted {
@@ -2611,6 +2653,95 @@ impl AppModel {
             slot.cache_valid = true;
         }
         Some(slot.cached_blocks.clone())
+    }
+
+    /// What a paired phone sees of one session (Claude transcript, or the terminal text).
+    fn remote_snapshot(&mut self, ui_id: &str, max_bytes: usize) -> Option<ade_remote::json::Value> {
+        let sid = SessionId::parse_ui_id(ui_id)?;
+        let waiting = self
+            .ui
+            .sessions
+            .iter()
+            .find(|e| e.id == ui_id)
+            .is_some_and(|e| e.status == SessionStatus::WaitingApproval);
+        let (agent, root_pid) = {
+            let session = self.manager.session(sid)?;
+            (session.info.agent, session.root_pid())
+        };
+        // Keep the whole encrypted answer well under the phone link's message limit.
+        let budget = max_bytes.min(96 * 1024);
+        if agent == ProcessAgent::Claude
+            && let Some(slot) = self.transcript_slot(sid, root_pid)
+            && let Some(tail) = slot.tail.as_ref()
+        {
+            return Some(crate::remote_view::from_transcript(ui_id, tail.items(), waiting, budget));
+        }
+        let text = crate::ministur_parse::read_terminal_grid_text(self.manager.session(sid)?);
+        Some(crate::remote_view::from_terminal(ui_id, &text, waiting, budget))
+    }
+
+    /// Deliver a phone's message through the same safe path as Ministür (bracketed paste, then a
+    /// separate delayed Enter). Never touches the draft in the Ministür input box.
+    fn remote_submit(&mut self, ui_id: &str, text: &str) -> Result<(), ade_remote::RemoteError> {
+        use ade_remote::{ErrorCode, RemoteError};
+        let fail = |m: &'static str| RemoteError::new(ErrorCode::BadRequest, m);
+        let sid = SessionId::parse_ui_id(ui_id).ok_or_else(|| fail("no such session"))?;
+        let now = self.activity_now();
+        let Some(session) = self.manager.session(sid) else {
+            return Err(RemoteError::new(ErrorCode::NotFound, "no such session"));
+        };
+        if session.info.agent == ProcessAgent::Shell {
+            return Err(fail("not an agent session"));
+        }
+        if !session.info.tab_open || session.info.state != SessionState::Running || session.terminal().is_none() {
+            return Err(fail("session is not running"));
+        }
+        if self.pending_submits.contains_key(&sid) {
+            return Err(fail("previous message is still being delivered"));
+        }
+        let raw_text = crate::ministur_parse::read_terminal_grid_text(session);
+        let bracketed_mode = session
+            .terminal()
+            .is_some_and(|t| t.term.lock().mode().contains(TermMode::BRACKETED_PASTE));
+        let readiness = crate::ministur_parse::detect_tui_readiness(session.info.agent, &raw_text, bracketed_mode);
+        match readiness {
+            crate::ministur_parse::TuiReadiness::Ready => {
+                if !Self::write_bracketed_payload(session, text) {
+                    return Err(fail("session is not ready"));
+                }
+                self.pending_submits.insert(
+                    sid,
+                    PendingSubmit::WaitingForCr { send_cr_at: now + self.submit_cr_delay },
+                );
+            }
+            _ => {
+                self.pending_submits.insert(
+                    sid,
+                    PendingSubmit::WaitingForReady { text: text.to_owned(), queued_at: now },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Answer the permission card a session is waiting on (same keys as the Ministür buttons).
+    fn remote_decide(&mut self, ui_id: &str, decision: ade_remote::Decision) -> Result<(), ade_remote::RemoteError> {
+        use ade_remote::{Decision, ErrorCode, RemoteError};
+        let sid = SessionId::parse_ui_id(ui_id)
+            .ok_or_else(|| RemoteError::new(ErrorCode::NotFound, "no such session"))?;
+        let keys: &[u8] = match decision {
+            Decision::Allow => b"y\r",
+            Decision::AllowAlways => b"a\r",
+            Decision::Deny => b"n\r",
+        };
+        let terminal = self
+            .manager
+            .session(sid)
+            .filter(|s| s.info.tab_open && s.info.state == SessionState::Running)
+            .and_then(|s| s.terminal())
+            .ok_or_else(|| RemoteError::new(ErrorCode::BadRequest, "session is not running"))?;
+        terminal.write(keys.to_vec());
+        Ok(())
     }
     fn write_bracketed_payload(session: &ade_sessions::ManagedSession, text: &str) -> bool {
         let Some(terminal) = session.terminal() else {
@@ -3436,6 +3567,7 @@ impl AppModel {
                         data.composer_cursor = Some(self.ministur_cursor.min(self.ministur_input.len()));
                         data.composer_selection = self.ministur_selection_range();
                     }
+                    data.zoom = self.settings.terminal_font_scale();
                     data.attachments = self.ministur_attachments.clone();
                     if matches!(
                         self.pending_submits.get(&sid),
@@ -4603,7 +4735,32 @@ impl AppModel {
         if let MainContent::Ministur(data) = &mut self.ui.content {
             data.scroll_offset = next_val;
         }
+        // Reached the top while scrolling up: bring in older messages (the view is anchored to
+        // the bottom, so what is on screen stays put).
+        if delta_px > 0.0 && next_target >= max_scroll - 1.0 && self.extend_transcript_history(id) {
+            self.sync_ui();
+        }
         Effects::damage(DamageKind::Chrome)
+    }
+
+    /// Load older transcript history for `id` (one step, rate limited). `true` when more arrived.
+    fn extend_transcript_history(&mut self, id: SessionId) -> bool {
+        let now = self.activity_now();
+        let Some(slot) = self.transcript_slots.get_mut(&id) else {
+            return false;
+        };
+        if slot.last_extend.is_some_and(|t| now.duration_since(t) < Duration::from_millis(1500)) {
+            return false;
+        }
+        let Some(tail) = slot.tail.as_mut() else {
+            return false;
+        };
+        if !tail.extend_history() {
+            return false;
+        }
+        slot.last_extend = Some(now);
+        slot.cache_valid = false;
+        true
     }
 
     fn advance_scroll_springs(&mut self, dt: f32) -> bool {
@@ -7211,6 +7368,78 @@ mod tests {
         model.set_remote_enabled_at(false, None);
         assert!(!model.remote_enabled());
         assert!(model.remote_handle_wire("{}", 0).is_none());
+        model.manager.terminate_all();
+    }
+
+    #[test]
+    fn a_full_phone_reads_a_session_and_sends_it_a_message_but_an_observer_cannot() {
+        use ade_remote::channel::{self, Direction, Kind};
+        use ade_remote::json::{self, Value};
+        use ade_remote::{Level, crypto};
+
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut model = AppModel::new(Arc::new(|| {}));
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        model.reduce(AppEvent::SpawnCustom {
+            agent: ProcessAgent::Claude,
+            cwd,
+            program: "cmd.exe".into(),
+            args: vec!["/C".into(), "ping -n 20 127.0.0.1 >NUL".into()],
+        });
+        let sid = model.active_session.unwrap();
+        let ui_id = sid.as_ui_id();
+        model.set_remote_enabled_at(true, None);
+
+        let mut phones = Vec::new();
+        for level in [Level::Full, Level::Observe] {
+            let key: [u8; 32] = crypto::random_array().unwrap();
+            let hub = model.remote.as_mut().unwrap();
+            let id = hub.service.devices_mut().request_pairing("Test").unwrap();
+            assert!(hub.service.devices_mut().approve(id, level));
+            hub.relay.add_device(id, key);
+            phones.push((id, key));
+        }
+        let mut clock = 1_800_000_000_000u64;
+        let mut call = |model: &mut AppModel, who: usize, text: &str| -> Value {
+            let (device, key) = phones[who];
+            clock += 10;
+            let env = channel::seal_message(&key, Kind::Message, Direction::ToDesktop, device, clock, text.as_bytes()).unwrap();
+            let wire = json::to_string(&Value::object(vec![
+                ("v", Value::uint(1)),
+                ("dev", Value::uint(device)),
+                ("m", Value::str(crypto::to_base64(&env))),
+            ]));
+            let reply = json::parse(&model.remote_handle_wire(&wire, clock + 1).unwrap(), 1 << 20).unwrap();
+            let env = crypto::from_base64(reply.get("m").unwrap().as_str().unwrap()).unwrap();
+            let payload = channel::open_message(&key, Kind::Message, Direction::ToPhone, device, &env, clock + 2, &mut channel::new_replay_guard()).unwrap();
+            json::parse(std::str::from_utf8(&payload).unwrap(), 1 << 20).unwrap()
+        };
+        let ok = |v: &Value| v.get("ok").and_then(Value::as_bool) == Some(true);
+        let code = |v: &Value| v.get("error").and_then(|e| e.get("code")).and_then(Value::as_str).unwrap_or("").to_owned();
+
+        // Reading: subscribe first, then a snapshot of the session with its id and a block list.
+        assert!(ok(&call(&mut model, 0, &format!(r#"{{"v":1,"id":1,"op":"subscribe","session":"{ui_id}"}}"#))));
+        let snap = call(&mut model, 0, &format!(r#"{{"v":1,"id":2,"op":"snapshot","session":"{ui_id}"}}"#));
+        assert!(ok(&snap), "{snap:?}");
+        let data = snap.get("data").unwrap();
+        assert_eq!(data.get("id").and_then(Value::as_str), Some(ui_id.as_str()));
+        assert!(matches!(data.get("blocks"), Some(Value::Array(_))));
+
+        // Sending: queued through the same path as Ministür; a second one waits its turn.
+        let send = format!(r#"{{"v":1,"id":3,"op":"send","session":"{ui_id}","text":"merhaba"}}"#);
+        assert!(ok(&call(&mut model, 0, &send)));
+        assert!(model.pending_submits.contains_key(&sid), "the message is on its way into the session");
+        assert_eq!(code(&call(&mut model, 0, &send)), "bad-request");
+
+        // An observer is refused and nothing is queued for it.
+        model.pending_submits.clear();
+        assert_eq!(code(&call(&mut model, 1, &send)), "forbidden");
+        assert!(model.pending_submits.is_empty());
+        // No approval is waiting, so an answer is refused.
+        let decide = format!(r#"{{"v":1,"id":4,"op":"decide","session":"{ui_id}","approval":"a","decision":"allow"}}"#);
+        assert_eq!(code(&call(&mut model, 0, &decide)), "bad-request");
+
+        model.set_remote_enabled_at(false, None);
         model.manager.terminate_all();
     }
 

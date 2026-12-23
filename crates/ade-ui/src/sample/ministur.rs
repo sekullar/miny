@@ -5,6 +5,7 @@ use super::types::{
 
 pub fn ministur_main() -> MinisturData {
     MinisturData {
+        zoom: 1.0,
         session_meta: Some("Claude Code · Opus · sentinel-hub".into()),
         notices: Vec::new(),
         empty_state: None,
@@ -104,6 +105,7 @@ pub fn ministur_main() -> MinisturData {
 
 pub fn ministur_delegation_showcase() -> MinisturData {
     MinisturData {
+        zoom: 1.0,
         session_meta: Some("Claude Code · Opus · sentinel-hub".into()),
         notices: Vec::new(),
         empty_state: None,

@@ -42,6 +42,7 @@ fn empty_ministur_state(theme: ColorTheme, agent: AgentKind, with_mascot: bool) 
         AgentKind::Shell => ("Kabuk", None, "Komut yazın…"),
     };
     state.content = MainContent::Ministur(MinisturData {
+        zoom: 1.0,
         session_meta: None,
         notices: vec!["auto mode · 1 agent".into()],
         empty_state: Some(MinisturEmptyState {

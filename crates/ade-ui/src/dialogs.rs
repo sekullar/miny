@@ -1808,7 +1808,7 @@ pub fn draw_settings_panel_animated(
         "Claude durum ve kota okuma",
         "Claude kotasını mesajsız oku",
         "Açılışta agy kota yenileme",
-        "Terminal yazı boyutu",
+        "Yazı boyutu (terminal ve Ministür)",
         "Kaydırma hızı",
         "RAM uyarı eşiği",
         "Açılışta oturumları geri yükle",

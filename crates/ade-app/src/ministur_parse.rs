@@ -1153,6 +1153,7 @@ mod claude {
         let session_meta = (!meta_parts.is_empty()).then(|| meta_parts.join(" · "));
         ParsedMinistur {
             data: MinisturData {
+                zoom: 1.0,
                 session_meta,
                 notices,
                 empty_state: None,
@@ -1388,6 +1389,7 @@ mod codex {
         let parsed_model = extract_model_from_meta(&meta_parts);
         ParsedMinistur {
             data: MinisturData {
+                zoom: 1.0,
                 session_meta: (!meta_parts.is_empty()).then(|| meta_parts.join(" · ")),
                 notices,
                 empty_state: None,
@@ -1586,6 +1588,7 @@ mod agy {
         let parsed_model = extract_model_from_meta(&meta_parts);
         ParsedMinistur {
             data: MinisturData {
+                zoom: 1.0,
                 session_meta: (!meta_parts.is_empty()).then(|| meta_parts.join(" · ")),
                 notices,
                 empty_state: None,

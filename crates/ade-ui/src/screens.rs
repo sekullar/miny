@@ -248,6 +248,7 @@ pub fn build_ministur_synthetic(painter: &mut CpuPainter, theme: &Theme) -> Buil
     let mut state = sample::ui_state_code();
     state.view_mode = crate::sample::ViewMode::Ministur;
     state.content = crate::MainContent::Ministur(MinisturData {
+        zoom: 1.0,
         session_meta: Some("Claude Code · Opus · synthetic-workspace".into()),
         notices: Vec::new(),
         empty_state: None,

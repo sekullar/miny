@@ -80,7 +80,7 @@ pub fn draw_remote_panel(
     draw_embedded_svg(dl, PHONE_SVG, tile.x + 9.0, tile.y + 9.0, 22.0, c.accent_nane_acik);
     let tx = tile.x + tile.w + 12.0;
     draw_text_centered(dl, painter, "Uzaktan yönetme", tx, tile.y - 1.0, 24.0, FONT_SESSION_TITLE, FontFamily::Ui, Weight::Bold, c.text_baslik, TextAlign::Left, None);
-    draw_text_centered(dl, painter, "Oturumlarını telefonundan izle", tx, tile.y + 22.0, 18.0, FONT_SMALL, FontFamily::Ui, Weight::Regular, c.text_soluk, TextAlign::Left, None);
+    draw_text_centered(dl, painter, "Oturumlarını telefonundan yönet", tx, tile.y + 22.0, 18.0, FONT_SMALL, FontFamily::Ui, Weight::Regular, c.text_soluk, TextAlign::Left, None);
     let close_im = im(HitTarget::RemoteClose);
     let close = draw_interactive_surface(dl, theme, pl.close_btn, R_BADGE, c.bg_chip_aktif, c.hover_yuzey, c.press_yuzey, c.hover_border, close_im, 0.0, false);
     draw_text_centered(dl, painter, "Esc", close.x + close.w * 0.5, close.y, close.h, FONT_SMALL, FontFamily::Ui, Weight::Regular, lerp_rgba(c.text_soluk, c.text_baslik, close_im.hover), TextAlign::Center, None);
@@ -165,7 +165,7 @@ pub fn draw_remote_panel(
             fill_circle(dl, tile.x + 56.0 + 4.0, tile.y + 34.0, 8.0, if *online { c.accent_nane } else { c.text_en_soluk });
             draw_text_centered(dl, painter, &data.status, tile.x + 56.0 + 14.0, tile.y + 24.0, 20.0, FONT_SMALL, FontFamily::Ui, Weight::Regular, c.text_soluk, TextAlign::Left, Some(iw - 70.0));
             y += 44.0 + 18.0;
-            for line in ["Oturum listesini görür", "Bitti, onay ve hata bildirimleri alır", "Mesaj içeriğini göremez, oturumu yönetemez"] {
+            for line in ["Oturumları ve konuşmaları görür", "Mesaj gönderir, izin isteklerini yanıtlar", "Bitti ve onay bildirimleri alır"] {
                 draw_embedded_svg(dl, crate::icons::CHECK_SVG, ix, y + 3.0, 14.0, c.accent_nane);
                 draw_text_centered(dl, painter, line, ix + 24.0, y, 20.0, FONT_SMALL, FontFamily::Ui, Weight::Regular, c.text_govde, TextAlign::Left, Some(iw - 24.0));
                 y += 24.0;
@@ -212,7 +212,7 @@ pub fn draw_remote_panel(
         draw_text_centered(dl, painter, &data.link_note, f.x + 22.0, fy, 18.0, FONT_SMALL, FontFamily::Ui, Weight::Regular, c.text_soluk, TextAlign::Left, Some(f.w - 22.0));
         fy += 19.0;
     }
-    draw_text_centered(dl, painter, "Yalnızca izleme · uçtan uca şifreli · Phoneix ve Tailscale ile uzaktan", f.x + 22.0, fy, 18.0, FONT_SMALL, FontFamily::Ui, Weight::Regular, c.text_en_soluk, TextAlign::Left, Some(f.w - 22.0));
+    draw_text_centered(dl, painter, "Uçtan uca şifreli · Phoneix ve Tailscale ile uzaktan", f.x + 22.0, fy, 18.0, FONT_SMALL, FontFamily::Ui, Weight::Regular, c.text_en_soluk, TextAlign::Left, Some(f.w - 22.0));
 }
 
 #[allow(clippy::too_many_arguments)]

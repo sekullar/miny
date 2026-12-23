@@ -393,6 +393,9 @@ pub struct MinisturAttachment {
 
 #[derive(Debug, Clone)]
 pub struct MinisturData {
+    /// Text zoom of the conversation (`1.0` = normal). The stream is laid out as if the column
+    /// were `1/zoom` as wide and then drawn scaled, so every block stays proportional.
+    pub zoom: f32,
     /// Quiet single-line session header strip (e.g. `Claude Code v2.1 · Opus · Max · C:\projeler`).
     pub session_meta: Option<String>,
     /// Quiet compact notices extracted from TUI chrome (e.g. quota limit, update, mode/agent count).

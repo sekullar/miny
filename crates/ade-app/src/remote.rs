@@ -10,10 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ade_remote::json::Value;
 use ade_remote::{
     Backend, BridgeClient, BridgeError, DeviceId, DeviceState, EventKind, Incoming, Level,
-    PairingRequest, Relay, Service, SessionInfo, Stored, StoredDevice, store,
+    PairingRequest, Relay, Service, Stored, StoredDevice, store,
 };
 
 /// Milliseconds since the Unix epoch (the clock the wire format uses).
@@ -49,19 +48,6 @@ pub enum RemoteConfirm {
     ShowCode,
     ApprovePairing,
     Revoke(DeviceId),
-}
-
-struct Sessions(Vec<SessionInfo>);
-
-impl Backend for Sessions {
-    fn sessions(&self) -> Vec<SessionInfo> {
-        self.0.clone()
-    }
-
-    /// Conversation snapshots arrive together with the phone app.
-    fn snapshot(&self, _session: &str, _max_bytes: usize) -> Option<Value> {
-        None
-    }
 }
 
 pub struct RemoteHub {
@@ -120,8 +106,8 @@ impl RemoteHub {
         let _ = store::save(path, &Stored { next_id: self.service.devices().next_id(), devices });
     }
 
-    pub fn handle_wire(&mut self, sessions: Vec<SessionInfo>, wire: &str, now_ms: u64) -> String {
-        self.relay.handle(&mut self.service, &Sessions(sessions), wire, now_ms)
+    pub fn handle_wire(&mut self, backend: &mut dyn Backend, wire: &str, now_ms: u64) -> String {
+        self.relay.handle(&mut self.service, backend, wire, now_ms)
     }
 
     pub fn publish(&mut self, kind: EventKind, session: &str) {
@@ -176,7 +162,7 @@ impl RemoteHub {
     }
 
     pub fn approve(&mut self, now_ms: u64) -> bool {
-        let done = self.relay.approve_pairing(&mut self.service, Level::Observe, now_ms).is_some();
+        let done = self.relay.approve_pairing(&mut self.service, Level::Full, now_ms).is_some();
         if done {
             self.code = None;
             self.save();
@@ -484,10 +470,21 @@ fn send_loop(stop: &AtomicBool, shared: &Mutex<Option<BridgeClient>>, rx: &Recei
 
 #[cfg(all(test, windows))]
 mod tests {
+    /// A backend with no sessions: pairing and authentication tests do not need any.
+    struct NoSessions;
+    impl Backend for NoSessions {
+        fn sessions(&self) -> Vec<ade_remote::SessionInfo> {
+            Vec::new()
+        }
+        fn snapshot(&mut self, _s: &str, _m: usize) -> Option<ade_remote::json::Value> {
+            None
+        }
+    }
+
     use super::*;
     use ade_remote::channel::{self, Direction, Kind};
     use ade_remote::crypto;
-    use ade_remote::json;
+    use ade_remote::json::{self, Value};
 
     const NOW: u64 = 1_800_000_000_000;
 
@@ -508,7 +505,7 @@ mod tests {
                 ("pair", Value::uint(1)),
                 ("m", Value::str(crypto::to_base64(&env))),
             ]));
-            let reply = json::parse(&hub.handle_wire(Vec::new(), &wire, at + 1), 1 << 20).unwrap();
+            let reply = json::parse(&hub.handle_wire(&mut NoSessions, &wire, at + 1), 1 << 20).unwrap();
             let env = crypto::from_base64(reply.get("m").unwrap().as_str().unwrap()).unwrap();
             let payload = channel::open_message(&pk, Kind::Pairing, Direction::ToPhone, 0, &env, at + 2, &mut channel::new_replay_guard()).unwrap();
             json::parse(std::str::from_utf8(&payload).unwrap(), 1 << 20).unwrap()
@@ -556,7 +553,7 @@ mod tests {
             ("dev", Value::uint(device)),
             ("m", Value::str(crypto::to_base64(&env))),
         ]));
-        let reply = json::parse(&again.handle_wire(Vec::new(), &wire, NOW + 41), 1 << 20).unwrap();
+        let reply = json::parse(&again.handle_wire(&mut NoSessions, &wire, NOW + 41), 1 << 20).unwrap();
         assert!(reply.get("err").is_none(), "the restored device must be answered");
 
         again.revoke(device);

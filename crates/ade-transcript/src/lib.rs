@@ -25,6 +25,10 @@ pub const MAX_ITEMS: usize = 400;
 pub const MAX_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 /// Initial look-back when a large transcript is opened for the first time.
 pub const INITIAL_TAIL_BYTES: u64 = 1024 * 1024;
+/// How far the history can be extended when the user scrolls to the top: each step doubles
+/// the look-back and the item limit, up to these caps (memory stays bounded).
+pub const MAX_ITEMS_EXTENDED: usize = 3_200;
+pub const MAX_TAIL_BYTES_EXTENDED: u64 = 16 * 1024 * 1024;
 /// Lines longer than this are skipped (image payloads, giant tool outputs).
 pub const MAX_LINE_BYTES: usize = 512 * 1024;
 /// Per-text truncation limits.
@@ -469,6 +473,13 @@ pub struct TranscriptTail {
     items: VecDeque<Item>,
     next_seq: u64,
     last_len: u64,
+    /// Item limit and file look-back; both grow when the user asks for older history.
+    max_items: usize,
+    lookback: u64,
+    /// File offset the first read started at (`0` = the whole file is covered).
+    head_offset: u64,
+    /// Older items were dropped because the item limit was reached.
+    evicted: bool,
 }
 
 impl std::fmt::Debug for TranscriptTail {
@@ -491,7 +502,43 @@ impl TranscriptTail {
             items: VecDeque::new(),
             next_seq: 1,
             last_len: 0,
+            max_items: MAX_ITEMS,
+            lookback: INITIAL_TAIL_BYTES,
+            head_offset: 0,
+            evicted: false,
         }
+    }
+
+    /// Older history exists (before the loaded part of the file, or dropped by the item limit)
+    /// and the caps have not been reached yet.
+    pub fn can_extend_history(&self) -> bool {
+        let more = self.head_offset > 0 || self.evicted;
+        more && (self.max_items < MAX_ITEMS_EXTENDED || self.lookback < MAX_TAIL_BYTES_EXTENDED)
+    }
+
+    /// Load roughly twice as much history. Reads synchronously up to the end of the file so the
+    /// items are complete when it returns. Returns `false` when there is nothing more to load.
+    pub fn extend_history(&mut self) -> bool {
+        if !self.can_extend_history() {
+            return false;
+        }
+        self.max_items = (self.max_items * 2).min(MAX_ITEMS_EXTENDED);
+        self.lookback = (self.lookback * 2).min(MAX_TAIL_BYTES_EXTENDED);
+        self.offset = 0;
+        self.started = false;
+        self.partial.clear();
+        self.items.clear();
+        self.next_seq = 1;
+        self.last_len = 0;
+        self.evicted = false;
+        // One refresh reads at most MAX_CHUNK_BYTES; keep going until the end of the file.
+        for _ in 0..=(MAX_TAIL_BYTES_EXTENDED / MAX_CHUNK_BYTES + 1) {
+            self.refresh();
+            if self.last_len != 0 || self.offset == 0 {
+                break;
+            }
+        }
+        true
     }
 
     pub fn items(&self) -> &VecDeque<Item> {
@@ -524,7 +571,8 @@ impl TranscriptTail {
         let mut skip_first_partial_line = false;
         if !self.started {
             self.started = true;
-            self.offset = len.saturating_sub(INITIAL_TAIL_BYTES);
+            self.offset = len.saturating_sub(self.lookback);
+            self.head_offset = self.offset;
             skip_first_partial_line = self.offset > 0;
         }
         let to_read = (len - self.offset).min(MAX_CHUNK_BYTES);
@@ -584,8 +632,9 @@ impl TranscriptTail {
                 });
                 self.next_seq += 1;
                 changed = true;
-                while self.items.len() > MAX_ITEMS {
+                while self.items.len() > self.max_items {
                     self.items.pop_front();
+                    self.evicted = true;
                 }
             }
         }
@@ -860,6 +909,40 @@ mod tests {
         assert_eq!(read_ai_title(&path), None);
         std::fs::write(&path, "{\"type\":\"ai-title\",\"aiTitle\":\"   \"}\n").unwrap();
         assert_eq!(read_ai_title(&path), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn older_history_loads_in_steps_up_to_a_cap() {
+        let dir = temp_dir("extend");
+        let path = dir.join("s.jsonl");
+        let mut text = String::new();
+        let total = MAX_ITEMS * 5;
+        for i in 0..total {
+            text.push_str(&format!(
+                r#"{{"type":"user","message":{{"role":"user","content":"mesaj {i}"}}}}"#
+            ));
+            text.push('\n');
+        }
+        std::fs::write(&path, text).unwrap();
+        let mut tail = TranscriptTail::open(path);
+        assert!(tail.refresh());
+        assert_eq!(tail.items().len(), MAX_ITEMS);
+        assert!(tail.can_extend_history());
+
+        assert!(tail.extend_history());
+        assert_eq!(tail.items().len(), MAX_ITEMS * 2, "one step doubles the history");
+        assert!(tail.extend_history());
+        assert_eq!(tail.items().len(), MAX_ITEMS * 4);
+        let last = match &tail.items().back().unwrap().kind {
+            ItemKind::User(t) => t.clone(),
+            _ => panic!(),
+        };
+        assert_eq!(last, format!("mesaj {}", total - 1), "the newest message stays last");
+        // The cap stops further growth even though the file has more.
+        while tail.extend_history() {}
+        assert_eq!(tail.items().len(), total.min(MAX_ITEMS_EXTENDED));
+        assert!(!tail.extend_history() || tail.items().len() == total);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

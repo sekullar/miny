@@ -6,6 +6,7 @@ mod folder_picker;
 mod ministur_parse;
 mod model;
 mod remote;
+mod remote_view;
 mod claude_screen;
 mod console;
 mod sound;

@@ -152,6 +152,7 @@ fn synthetic_before_ministur_state() -> UiState {
         tone: McpBadgeTone::Active,
     });
     state.content = MainContent::Ministur(MinisturData {
+        zoom: 1.0,
         session_meta: None,
         notices: Vec::new(),
         empty_state: None,
@@ -191,6 +192,7 @@ fn synthetic_after_ministur_state(theme: ColorTheme) -> UiState {
         tone: McpBadgeTone::Active,
     });
     state.content = MainContent::Ministur(MinisturData {
+        zoom: 1.0,
         session_meta: Some(
             "Claude Code v2.1.318 · Opus 4.6 · Claude Max · C:\\projeler\\synthetic-app".into(),
         ),
@@ -313,6 +315,7 @@ fn main() {
     codex_state.color_theme = ColorTheme::Mavi;
     codex_state.view_mode = ViewMode::Ministur;
     codex_state.content = MainContent::Ministur(MinisturData {
+        zoom: 1.0,
         session_meta: Some("OpenAI Codex v0.18.0 · C:\\projeler\\synthetic-app".into()),
         notices: vec!["92% context left".into()],
         empty_state: None,
@@ -357,6 +360,7 @@ fn main() {
     agy_state.color_theme = ColorTheme::Beyaz;
     agy_state.view_mode = ViewMode::Ministur;
     agy_state.content = MainContent::Ministur(MinisturData {
+        zoom: 1.0,
         session_meta: Some("agy v1.2 · Gemini · C:\\projeler\\synthetic-app".into()),
         notices: Vec::new(),
         empty_state: None,

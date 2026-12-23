@@ -14,7 +14,7 @@ use crate::access::{DeviceBook, DeviceId};
 use crate::guard::RateLimiter;
 use crate::json::{self, Value};
 use crate::protocol::{
-    Agent, ErrorCode, EventKind, RemoteError, Request, Response, decode_request, encode_response,
+    Agent, Decision, ErrorCode, EventKind, RemoteError, Request, Response, decode_request, encode_response,
     event_value,
 };
 use crate::queue::EventQueue;
@@ -62,7 +62,16 @@ pub struct SessionInfo {
 pub trait Backend {
     fn sessions(&self) -> Vec<SessionInfo>;
     /// The latest blocks of one session, serialised to at most `max_bytes`; `None` if unknown.
-    fn snapshot(&self, session: &str, max_bytes: usize) -> Option<Value>;
+    fn snapshot(&mut self, session: &str, max_bytes: usize) -> Option<Value>;
+    /// Type `text` into the session as if the user had sent it. Only called for devices allowed
+    /// to send, with a validated session id and text.
+    fn send_message(&mut self, _session: &str, _text: &str) -> Result<(), RemoteError> {
+        Err(RemoteError::new(ErrorCode::Unsupported, "not available in this version"))
+    }
+    /// Answer the permission card the session is waiting on.
+    fn decide(&mut self, _session: &str, _decision: Decision) -> Result<(), RemoteError> {
+        Err(RemoteError::new(ErrorCode::Unsupported, "not available in this version"))
+    }
 }
 
 /// One line of the activity log shown in Settings.
@@ -170,13 +179,13 @@ impl Service {
         &mut self,
         device: DeviceId,
         text: &str,
-        backend: &dyn Backend,
+        backend: &mut dyn Backend,
         now_ms: u64,
     ) -> String {
         encode_response(&self.respond(device, text, backend, now_ms))
     }
 
-    fn respond(&mut self, device: DeviceId, text: &str, backend: &dyn Backend, now_ms: u64) -> Response {
+    fn respond(&mut self, device: DeviceId, text: &str, backend: &mut dyn Backend, now_ms: u64) -> Response {
         let frame = match decode_request(text) {
             Ok(frame) => frame,
             Err(e) => return e.into_response(),
@@ -205,7 +214,7 @@ impl Service {
         &mut self,
         device: DeviceId,
         request: &Request,
-        backend: &dyn Backend,
+        backend: &mut dyn Backend,
         now_ms: u64,
     ) -> Result<Value, RemoteError> {
         match request {
@@ -273,11 +282,30 @@ impl Service {
                 self.queues.entry(device).or_default().ack(*seq);
                 Ok(Value::object(vec![("acked", Value::uint(*seq))]))
             }
+            Request::SendMessage { session, text } => {
+                if !backend.sessions().iter().any(|s| s.id == *session) {
+                    return Err(not_found());
+                }
+                backend.send_message(session, text)?;
+                self.record(now_ms, device, "send", Some(session));
+                Ok(Value::object(vec![("sent", Value::Bool(true))]))
+            }
+            Request::Decide { session, decision, .. } => {
+                let waiting = backend
+                    .sessions()
+                    .iter()
+                    .find(|s| s.id == *session)
+                    .map(|s| s.status == SessionStatus::WaitingApproval)
+                    .ok_or_else(not_found)?;
+                if !waiting {
+                    return Err(RemoteError::new(ErrorCode::BadRequest, "no approval is waiting"));
+                }
+                backend.decide(session, *decision)?;
+                self.record(now_ms, device, "decide", Some(session));
+                Ok(Value::object(vec![("decided", Value::Bool(true))]))
+            }
             // Allowed for this device's level, but not implemented in this version yet.
-            Request::Decide { .. }
-            | Request::SendMessage { .. }
-            | Request::Start { .. }
-            | Request::Stop { .. } => Err(RemoteError::new(
+            Request::Start { .. } | Request::Stop { .. } => Err(RemoteError::new(
                 ErrorCode::Unsupported,
                 "not available in this version",
             )),
@@ -334,7 +362,7 @@ mod tests {
             ]
         }
 
-        fn snapshot(&self, session: &str, _max: usize) -> Option<Value> {
+        fn snapshot(&mut self, session: &str, _max: usize) -> Option<Value> {
             self.sessions().iter().find(|s| s.id == session).map(|s| {
                 Value::object(vec![
                     ("id", Value::str(s.id.clone())),
@@ -351,8 +379,8 @@ mod tests {
     }
 
     fn call(service: &mut Service, device: DeviceId, text: &str, now: u64) -> Value {
-        let backend = Fake { snapshot_len: 10 };
-        json::parse(&service.handle(device, text, &backend, now), 1 << 20).unwrap()
+        let mut backend = Fake { snapshot_len: 10 };
+        json::parse(&service.handle(device, text, &mut backend, now), 1 << 20).unwrap()
     }
 
     fn ok(v: &Value) -> bool {
@@ -418,8 +446,8 @@ mod tests {
         let mut s = Service::new();
         let d = paired(&mut s, Level::Observe);
         call(&mut s, d, r#"{"v":1,"id":1,"op":"subscribe","session":"s1"}"#, 0);
-        let big = Fake { snapshot_len: SNAPSHOT_MAX_BYTES + 10 };
-        let text = s.handle(d, r#"{"v":1,"id":2,"op":"snapshot","session":"s1"}"#, &big, 0);
+        let mut big = Fake { snapshot_len: SNAPSHOT_MAX_BYTES + 10 };
+        let text = s.handle(d, r#"{"v":1,"id":2,"op":"snapshot","session":"s1"}"#, &mut big, 0);
         let r = json::parse(&text, 1 << 20).unwrap();
         assert_eq!(error_code(&r), "too-large");
     }
@@ -455,6 +483,69 @@ mod tests {
         let rb = call(&mut s, b, r#"{"v":1,"id":6,"op":"events"}"#, 0);
         assert_eq!(kinds(&rb).len(), 2);
         assert_eq!(ra.get("data").unwrap().get("gap").and_then(Value::as_bool), Some(false));
+    }
+
+    /// Records what the service asked the app to do.
+    struct Recorder {
+        sent: Vec<(String, String)>,
+        decided: Vec<(String, Decision)>,
+        waiting: bool,
+    }
+
+    impl Backend for Recorder {
+        fn sessions(&self) -> Vec<SessionInfo> {
+            vec![SessionInfo {
+                id: "s1".into(),
+                agent: Agent::Claude,
+                title: "Ilk".into(),
+                project: "Miny".into(),
+                status: if self.waiting { SessionStatus::WaitingApproval } else { SessionStatus::Working },
+                ram_bytes: None,
+            }]
+        }
+        fn snapshot(&mut self, _s: &str, _m: usize) -> Option<Value> {
+            None
+        }
+        fn send_message(&mut self, session: &str, text: &str) -> Result<(), RemoteError> {
+            self.sent.push((session.into(), text.into()));
+            Ok(())
+        }
+        fn decide(&mut self, session: &str, decision: Decision) -> Result<(), RemoteError> {
+            self.decided.push((session.into(), decision));
+            Ok(())
+        }
+    }
+
+    fn call_with(service: &mut Service, device: DeviceId, text: &str, backend: &mut Recorder) -> Value {
+        json::parse(&service.handle(device, text, backend, 0), 1 << 20).unwrap()
+    }
+
+    #[test]
+    fn full_devices_send_messages_and_answer_approvals_and_it_is_logged_without_content() {
+        let mut s = Service::new();
+        let obs = paired(&mut s, Level::Observe);
+        let approve = paired(&mut s, Level::Approve);
+        let full = paired(&mut s, Level::Full);
+        let mut b = Recorder { sent: vec![], decided: vec![], waiting: false };
+        let send = r#"{"v":1,"id":1,"op":"send","session":"s1","text":"merhaba"}"#;
+        assert_eq!(error_code(&call_with(&mut s, obs, send, &mut b)), "forbidden");
+        assert_eq!(error_code(&call_with(&mut s, approve, send, &mut b)), "forbidden");
+        assert!(b.sent.is_empty());
+        assert!(ok(&call_with(&mut s, full, send, &mut b)));
+        assert_eq!(b.sent, [("s1".to_owned(), "merhaba".to_owned())]);
+        let unknown = r#"{"v":1,"id":2,"op":"send","session":"zz","text":"x"}"#;
+        assert_eq!(error_code(&call_with(&mut s, full, unknown, &mut b)), "not-found");
+
+        // An approval can only be answered while the session is waiting on one.
+        let decide = r#"{"v":1,"id":3,"op":"decide","session":"s1","approval":"a1","decision":"allow-always"}"#;
+        assert_eq!(error_code(&call_with(&mut s, approve, decide, &mut b)), "bad-request");
+        b.waiting = true;
+        assert!(ok(&call_with(&mut s, approve, decide, &mut b)));
+        assert_eq!(b.decided, [("s1".to_owned(), Decision::AllowAlways)]);
+        assert_eq!(error_code(&call_with(&mut s, obs, decide, &mut b)), "forbidden");
+
+        let actions: Vec<&str> = s.log().map(|l| l.action).collect();
+        assert!(actions.contains(&"send") && actions.contains(&"decide"));
     }
 
     #[test]
