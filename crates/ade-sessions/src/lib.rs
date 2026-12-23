@@ -1742,6 +1742,13 @@ impl SessionManager {
             .count()
     }
 
+    /// Flags a session whose agent finished a turn while nobody was looking at it.
+    pub fn mark_unread(&mut self, id: SessionId) {
+        if let Some(session) = self.sessions.iter_mut().find(|s| s.info.id == id) {
+            session.info.unread = true;
+        }
+    }
+
     pub fn mark_read(&mut self, id: SessionId) {
         if let Some(session) = self.sessions.iter_mut().find(|s| s.info.id == id) {
             session.info.unread = false;

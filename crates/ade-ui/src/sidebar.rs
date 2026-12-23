@@ -875,6 +875,9 @@ fn draw_session_entry_row_animated(
         0.0,
     );
 
+    // A finished session nobody has opened yet: a lighter row so it reads as "not looked at".
+    let unseen = s.unread && !focused && !closed && !running;
+    let unseen_color = lerp_rgba(c.bg_panel, c.hover_yuzey, 0.8);
     let cut_color = if focused {
         interactive_fill_color(
             c.bg_odak_satir,
@@ -895,12 +898,14 @@ fn draw_session_entry_row_animated(
                 press: row_im.press,
             },
         )
+    } else if unseen {
+        unseen_color
     } else {
         c.bg_panel
     };
 
     if (focused && (!has_sliding_sel || row_im.press > 0.01))
-        || (!focused && (hover_t > 0.01 || row_im.press > 0.01))
+        || (!focused && (hover_t > 0.01 || row_im.press > 0.01 || unseen))
     {
         fill_rect(dl, row_vis, cut_color, R_ROW);
     }

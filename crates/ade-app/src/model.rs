@@ -2185,6 +2185,22 @@ impl AppModel {
         }
     }
 
+    /// Automatic agy quota refresh only when agy already answered once (never nag a machine
+    /// that does not have it).
+    pub fn auto_refresh_agy_quota(&self) -> bool {
+        self.usage.agy.is_some()
+    }
+
+    /// Automatic Claude quota refresh via the hidden `/usage` probe: only when no Miny Claude
+    /// session is running (a live session already feeds the quota through its statusLine, for free).
+    pub fn auto_refresh_claude_quota(&self) -> bool {
+        self.settings.claude_status_enabled
+            && self.settings.claude_probe_without_message
+            && !self.manager.sessions().iter().any(|s| {
+                s.info.agent == ProcessAgent::Claude && s.info.state == SessionState::Running
+            })
+    }
+
     pub fn has_live_processes(&self) -> bool {
         self.manager.has_live_processes()
     }
@@ -2919,6 +2935,8 @@ impl AppModel {
         // Claude (and any exited session) finished its work: Running -> Idle / Finished.
         let sound_now = self.activity_now();
         let mut finished_now = false;
+        let mut finished_unseen: Vec<String> = Vec::new();
+        let active_ui_id = self.active_session.map(SessionId::as_ui_id);
         let mut next_status: HashMap<String, SessionStatus> = HashMap::with_capacity(entries.len());
         for e in &entries {
             if let Some(prev) = self.prev_session_status.get(&e.id)
@@ -2927,9 +2945,22 @@ impl AppModel {
                 && e.agent != AgentKind::Shell
             {
                 finished_now = true;
+                if active_ui_id.as_deref() != Some(e.id.as_str()) {
+                    finished_unseen.push(e.id.clone());
+                }
             }
             if e.agent != AgentKind::Shell {
                 next_status.insert(e.id.clone(), e.status);
+            }
+        }
+        // A session that went quiet while another one is in front stays highlighted in the
+        // sidebar until it is opened.
+        for id in &finished_unseen {
+            if let Some(sid) = SessionId::parse_ui_id(id) {
+                self.manager.mark_unread(sid);
+            }
+            if let Some(entry) = entries.iter_mut().find(|e| &e.id == id) {
+                entry.unread = true;
             }
         }
         self.claude_busy = entries
@@ -4573,6 +4604,49 @@ impl AppModel {
         self.ui.context_menu = None;
     }
 
+    /// Ends a session for good: remembers it under recent sessions (so the
+    /// welcome screen can resume the exact conversation), kills the process
+    /// and drops every per-session cache, including the sidebar row.
+    fn terminate_session(&mut self, id: SessionId) {
+        if let Some((agent, cwd, title, resume_id)) = self.manager.session(id).map(|session| {
+            (
+                session.info.agent,
+                session.info.cwd.clone(),
+                session.info.title.clone(),
+                self.claude_resume_id(session),
+            )
+        }) {
+            self.remember_recent(agent, &cwd, &title, resume_id);
+        }
+        self.manager.remove(id);
+        self.views.remove(&id);
+        self.ram_dismissed.remove(&id);
+        self.continue_watch.remove(&id);
+        self.mcp_restarted_at.remove(&id);
+        self.mcp_hints_cache.remove(&id);
+        self.ministur_expanded_tools.remove(&id);
+        self.ministur_scroll.remove(&id);
+        self.ministur_scroll_spring.remove(&id);
+        self.ministur_last_total_h.remove(&id);
+        self.session_activity.remove(&id);
+        self.pending_submits.remove(&id);
+        self.last_paste_at.remove(&id);
+        self.open_tab_order.retain(|&candidate| candidate != id);
+        if self.mcp_panel_session == Some(id) {
+            self.ui.mcp_panel = None;
+            self.mcp_panel_session = None;
+        }
+        if self.active_session == Some(id) {
+            self.active_session = self
+                .open_tab_order
+                .first()
+                .copied()
+                .or_else(|| self.first_open_tab());
+        }
+        self.mark_state_dirty();
+        self.sync_ui();
+    }
+
     fn select_session(&mut self, id: SessionId) {
         let was_active = self.active_session == Some(id);
         let was_open = self.manager.session(id).is_some_and(|s| s.info.tab_open);
@@ -4834,17 +4908,9 @@ impl AppModel {
                 if let Some(id_str) = self.ui.open_tabs.get(i).cloned()
                     && let Some(id) = SessionId::parse_ui_id(&id_str)
                 {
-                    self.manager.close_tab(id);
-                    self.open_tab_order.retain(|&candidate| candidate != id);
-                    if self.active_session == Some(id) {
-                        self.active_session = self
-                            .open_tab_order
-                            .first()
-                            .copied()
-                            .or_else(|| self.first_open_tab());
-                    }
-                    self.mark_state_dirty();
-                    self.sync_ui();
+                    // Closing a tab ends the session and removes its sidebar row.
+                    // The conversation stays resumable from the welcome screen.
+                    self.terminate_session(id);
                 }
                 Effects::damage(DamageKind::Chrome)
             }
@@ -4934,45 +5000,7 @@ impl AppModel {
                     }
                     Effects::damage(DamageKind::Chrome)
                 } else if let Some(id) = self.pending_termination.take() {
-                    if let Some((agent, cwd, title, resume_id)) =
-                        self.manager.session(id).map(|session| {
-                            (
-                                session.info.agent,
-                                session.info.cwd.clone(),
-                                session.info.title.clone(),
-                                self.claude_resume_id(session),
-                            )
-                        })
-                    {
-                        self.remember_recent(agent, &cwd, &title, resume_id);
-                    }
-                    self.manager.remove(id);
-                    self.views.remove(&id);
-                    self.ram_dismissed.remove(&id);
-                    self.continue_watch.remove(&id);
-                    self.mcp_restarted_at.remove(&id);
-                    self.mcp_hints_cache.remove(&id);
-                    self.ministur_expanded_tools.remove(&id);
-                    self.ministur_scroll.remove(&id);
-                    self.ministur_scroll_spring.remove(&id);
-                    self.ministur_last_total_h.remove(&id);
-                    self.session_activity.remove(&id);
-                    self.pending_submits.remove(&id);
-                    self.last_paste_at.remove(&id);
-                    self.open_tab_order.retain(|&candidate| candidate != id);
-                    if self.mcp_panel_session == Some(id) {
-                        self.ui.mcp_panel = None;
-                        self.mcp_panel_session = None;
-                    }
-                    if self.active_session == Some(id) {
-                        self.active_session = self
-                            .open_tab_order
-                            .first()
-                            .copied()
-                            .or_else(|| self.first_open_tab());
-                    }
-                    self.mark_state_dirty();
-                    self.sync_ui();
+                    self.terminate_session(id);
                     Effects::damage(DamageKind::Chrome)
                 } else {
                     self.remember_all_sessions();
@@ -6693,6 +6721,66 @@ mod tests {
     }
 
     #[test]
+    fn claude_busy_to_idle_plays_the_finish_sound_even_when_another_session_is_active() {
+        use ade_usage::{ClaudeRuntimeStatus, ClaudeSessionState, UsageSnapshot};
+        use std::collections::BTreeMap;
+
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut model = AppModel::new(Arc::new(|| {}));
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let args = vec!["/C".to_string(), "ping -n 20 127.0.0.1 >NUL".to_string()];
+        model.reduce(AppEvent::SpawnCustom {
+            agent: ProcessAgent::Claude,
+            cwd: cwd.clone(),
+            program: "cmd.exe".into(),
+            args: args.clone(),
+        });
+        let claude_id = model.active_session.unwrap();
+        let claude_pid = model.manager.session(claude_id).unwrap().root_pid().unwrap();
+        // A second session in front: the finishing one is a background session.
+        model.reduce(AppEvent::SpawnCustom {
+            agent: ProcessAgent::Shell,
+            cwd,
+            program: "cmd.exe".into(),
+            args,
+        });
+        assert_ne!(model.active_session, Some(claude_id));
+
+        let snapshot = |status| {
+            let mut pids = BTreeMap::new();
+            pids.insert(
+                claude_pid,
+                ClaudeSessionState {
+                    pid: claude_pid,
+                    status,
+                    status_updated_at_epoch: Some(1),
+                },
+            );
+            UsageSnapshot {
+                claude_pid_status: pids,
+                ..UsageSnapshot::default()
+            }
+        };
+        model.reduce(AppEvent::UsageUpdated(Box::new(snapshot(ClaudeRuntimeStatus::Busy))));
+        assert!(!model.take_sound_request());
+        model.reduce(AppEvent::UsageUpdated(Box::new(snapshot(ClaudeRuntimeStatus::Idle))));
+        assert!(
+            model.take_sound_request(),
+            "a background Claude session finishing must ring"
+        );
+        assert!(model.manager.session(claude_id).unwrap().info.unread);
+        assert!(model.ui.session_by_id(&claude_id.as_ui_id()).unwrap().unread);
+        // Opening it clears the highlight.
+        model.reduce(AppEvent::Hit {
+            target: HitTarget::SessionRow(claude_id.as_ui_id()),
+            pointer_logical: (0.0, 0.0),
+        });
+        assert!(!model.manager.session(claude_id).unwrap().info.unread);
+        assert!(!model.ui.session_by_id(&claude_id.as_ui_id()).unwrap().unread);
+        model.manager.terminate_all();
+    }
+
+    #[test]
     fn finish_sound_toggle_persists_and_previews() {
         let mut model = AppModel::new(Arc::new(|| {}));
         assert!(model.settings.finish_sound, "on by default");
@@ -6956,6 +7044,91 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// Manual probe: does trimming the working set of an idle Claude give RAM back to Windows, and
+    /// how fast does it come back? Prints MiB numbers (`-- --ignored --nocapture`). Uses no tokens.
+    #[test]
+    #[ignore]
+    fn claude_ram_trim_probe() {
+        use core::ffi::c_void;
+        #[repr(C)]
+        struct Counters {
+            cb: u32,
+            page_faults: u32,
+            peak_ws: usize,
+            ws: usize,
+            peak_paged: usize,
+            paged: usize,
+            peak_nonpaged: usize,
+            nonpaged: usize,
+            pagefile: usize,
+            peak_pagefile: usize,
+            private: usize,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+            fn CloseHandle(h: *mut c_void) -> i32;
+            fn K32GetProcessMemoryInfo(h: *mut c_void, c: *mut Counters, cb: u32) -> i32;
+            fn K32EmptyWorkingSet(h: *mut c_void) -> i32;
+        }
+        const QUERY: u32 = 0x0400 | 0x0010; // PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
+        const SET_QUOTA: u32 = 0x0100;
+        let measure = |pids: &[u32]| -> (f64, f64) {
+            let (mut ws, mut private) = (0usize, 0usize);
+            for &pid in pids {
+                unsafe {
+                    let h = OpenProcess(QUERY, 0, pid);
+                    if h.is_null() {
+                        continue;
+                    }
+                    let mut c: Counters = core::mem::zeroed();
+                    c.cb = core::mem::size_of::<Counters>() as u32;
+                    if K32GetProcessMemoryInfo(h, &mut c, c.cb) != 0 {
+                        ws += c.ws;
+                        private += c.private;
+                    }
+                    CloseHandle(h);
+                }
+            }
+            (ws as f64 / 1_048_576.0, private as f64 / 1_048_576.0)
+        };
+        let trim = |pids: &[u32]| {
+            for &pid in pids {
+                unsafe {
+                    let h = OpenProcess(QUERY | SET_QUOTA, 0, pid);
+                    if !h.is_null() {
+                        K32EmptyWorkingSet(h);
+                        CloseHandle(h);
+                    }
+                }
+            }
+        };
+        let cwd = std::env::var_os("MINY_PROBE_CWD")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap());
+        let mut manager = SessionManager::default();
+        let id = manager.spawn(ProcessAgent::Claude, &cwd, None).expect("spawn claude");
+        std::thread::sleep(Duration::from_secs(14));
+        let root = manager.session(id).unwrap().root_pid().expect("root pid");
+        let mut pids = vec![root];
+        pids.extend(ade_sessions::descendant_pids(root));
+        let (ws0, pr0) = measure(&pids);
+        println!("PROCS {}  idle start:   working set {ws0:.0} MiB, private {pr0:.0} MiB", pids.len());
+        trim(&pids);
+        std::thread::sleep(Duration::from_millis(1500));
+        let (ws1, pr1) = measure(&pids);
+        println!("PROCS {}  after trim:   working set {ws1:.0} MiB, private {pr1:.0} MiB", pids.len());
+        std::thread::sleep(Duration::from_secs(20));
+        let (ws2, pr2) = measure(&pids);
+        println!("PROCS {}  20 s later:   working set {ws2:.0} MiB, private {pr2:.0} MiB", pids.len());
+        let t = std::time::Instant::now();
+        manager.session(id).unwrap().terminal().unwrap().write(b"x".to_vec());
+        std::thread::sleep(Duration::from_millis(1500));
+        let (ws3, pr3) = measure(&pids);
+        println!("PROCS {}  after a key:  working set {ws3:.0} MiB, private {pr3:.0} MiB ({:?})", pids.len(), t.elapsed());
+        manager.clear();
+    }
+
     #[test]
     fn tool_script_installs_when_missing_and_signs_in_when_found() {
         let (agent, install) = tool_script(0, None).expect("claude");
@@ -7024,10 +7197,8 @@ mod tests {
             SessionState::Running
         );
 
-        model.reduce(AppEvent::Hit {
-            target: HitTarget::TabClose(0),
-            pointer_logical: (0.0, 0.0),
-        });
+        model.manager.close_tab(id);
+        model.sync_ui();
         assert_eq!(
             model.manager.session(id).unwrap().info.state,
             SessionState::ClosedTab
@@ -7062,10 +7233,8 @@ mod tests {
         let original_pid = model.manager.session(id).unwrap().root_pid();
         assert!(original_pid.is_some());
 
-        model.reduce(AppEvent::Hit {
-            target: HitTarget::TabClose(0),
-            pointer_logical: (0.0, 0.0),
-        });
+        model.manager.close_tab(id);
+        model.sync_ui();
         assert_eq!(
             model.manager.session(id).unwrap().info.state,
             SessionState::ClosedTab
@@ -7165,6 +7334,23 @@ mod tests {
         assert!(model.manager.sessions().is_empty());
         assert!(model.ui.sessions.is_empty());
         assert_eq!(model.active_session, None);
+    }
+
+    #[test]
+    fn closing_a_tab_ends_the_session_and_removes_its_sidebar_row() {
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut model = AppModel::new(Arc::new(|| {}));
+        let id = spawn_long_session(&mut model);
+        assert!(model.ui.session_by_id(&id.as_ui_id()).is_some());
+
+        model.reduce(AppEvent::Hit {
+            target: HitTarget::TabClose(0),
+            pointer_logical: (0.0, 0.0),
+        });
+        assert!(model.manager.session(id).is_none());
+        assert!(model.ui.session_by_id(&id.as_ui_id()).is_none());
+        assert!(model.ui.open_tabs.is_empty());
+        model.manager.terminate_all();
     }
 
     #[test]
@@ -8393,10 +8579,8 @@ mod tests {
         // Spawn 2 sessions, close tab on first, save snapshot.
         let s1 = spawn_long_session(&mut model);
         let _s2 = spawn_long_session(&mut model);
-        model.reduce(AppEvent::Hit {
-            target: HitTarget::TabClose(0),
-            pointer_logical: (0.0, 0.0),
-        });
+        model.manager.close_tab(s1);
+        model.sync_ui();
         assert!(!model.manager.session(s1).unwrap().info.tab_open);
 
         // Clean app exit must capture exit_state_snapshot BEFORE clearing sessions.

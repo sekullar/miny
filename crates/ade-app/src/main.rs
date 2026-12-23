@@ -40,6 +40,10 @@ use ade_usage::{AgyFetchError, AgyQuotaSnapshot, LocalUsageTracker, USAGE_POLL_I
 
 /// Slow status poll while the window is hidden and a Claude session is busy (finish sound).
 const HIDDEN_FINISH_POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// Quotas refresh by themselves while the window is visible (no tokens are used).
+const AUTO_QUOTA_INTERVAL: Duration = Duration::from_secs(180);
+/// Repeated failures slow the automatic refresh down (3 min -> up to 24 min).
+const AUTO_QUOTA_MAX_BACKOFF_SHIFT: u32 = 3;
 use model::{
     AppEvent, AppKey, AppModel, DamageKind, Effects, KeyMods, TerminalView, apply_damage,
     should_sample_sessions,
@@ -74,6 +78,8 @@ struct App {
     wake_pending: Arc<AtomicBool>,
     agy_refresh_in_flight: Arc<AtomicBool>,
     claude_probe_in_flight: Arc<AtomicBool>,
+    last_auto_quota: Instant,
+    auto_quota_failures: u32,
     folder_dialog_in_flight: Arc<AtomicBool>,
     folder_picker: Arc<dyn folder_picker::FolderPickerProvider>,
     clipboard: Arc<dyn clipboard::ClipboardProvider>,
@@ -582,7 +588,7 @@ impl App {
             });
     }
 
-    fn trigger_claude_probe(&mut self) {
+    fn trigger_claude_probe(&mut self, silent: bool) {
         if !self.model.settings.claude_status_enabled
             || !self.model.settings.claude_probe_without_message
         {
@@ -595,7 +601,9 @@ impl App {
         {
             return;
         }
-        self.model.ui.claude_quota_probing = true;
+        if !silent {
+            self.model.ui.claude_quota_probing = true;
+        }
         let preferred_cwd = self
             .model
             .manager
@@ -679,7 +687,7 @@ impl App {
             self.trigger_agy_refresh();
         }
         if effects.refresh_claude_quota {
-            self.trigger_claude_probe();
+            self.trigger_claude_probe(false);
         }
         if let Some(initial_dir) = effects.open_folder_dialog {
             self.spawn_folder_picker(initial_dir);
@@ -1395,7 +1403,7 @@ impl ApplicationHandler<Wake> for App {
             && self.model.settings.claude_probe_without_message
             && std::env::var_os("MINY_DISABLE_STARTUP_CLAUDE_PROBE").is_none()
         {
-            self.trigger_claude_probe();
+            self.trigger_claude_probe(false);
         }
         let _ = self.dispatch(
             AppEvent::SetUpdateInstallable(updater::installed_dir().is_some()),
@@ -1424,17 +1432,20 @@ impl ApplicationHandler<Wake> for App {
             Wake::AgyUsage(result) => {
                 match result {
                     Ok(agy) => {
+                        self.auto_quota_failures = 0;
                         if let Some(snapshot) = self.usage_tracker.apply_agy_snapshot(Some(agy)) {
                             let _ = self.dispatch(AppEvent::UsageUpdated(Box::new(snapshot)), el);
                         }
                     }
                     Err(error) => {
+                        self.auto_quota_failures = self.auto_quota_failures.saturating_add(1);
                         let _ = self.dispatch(AppEvent::UsageError(error.user_hint_tr()), el);
                     }
                 }
             }
             Wake::ClaudeUsageProbe(result) => match result {
                 Ok(summary) => {
+                    self.auto_quota_failures = 0;
                     if let Some(snapshot) =
                         self.usage_tracker.apply_claude_quota_snapshot(Some(summary))
                     {
@@ -1445,6 +1456,7 @@ impl ApplicationHandler<Wake> for App {
                     }
                 }
                 Err(error) => {
+                    self.auto_quota_failures = self.auto_quota_failures.saturating_add(1);
                     let _ = self.dispatch(AppEvent::ClaudeProbeError(error.user_hint_tr()), el);
                 }
             },
@@ -1540,6 +1552,17 @@ impl ApplicationHandler<Wake> for App {
         if window_visible && now.duration_since(self.last_usage_poll) >= USAGE_POLL_INTERVAL {
             self.poll_local_usage(el);
         }
+        let auto_quota_every =
+            AUTO_QUOTA_INTERVAL * (1u32 << self.auto_quota_failures.min(AUTO_QUOTA_MAX_BACKOFF_SHIFT));
+        if window_visible && now.duration_since(self.last_auto_quota) >= auto_quota_every {
+            self.last_auto_quota = now;
+            if self.model.auto_refresh_agy_quota() {
+                self.trigger_agy_refresh();
+            }
+            if self.model.auto_refresh_claude_quota() {
+                self.trigger_claude_probe(true);
+            }
+        }
         let hidden_finish_poll = !window_visible && self.model.needs_hidden_finish_poll();
         if hidden_finish_poll
             && now.duration_since(self.last_usage_poll) >= HIDDEN_FINISH_POLL_INTERVAL
@@ -1565,6 +1588,7 @@ impl ApplicationHandler<Wake> for App {
             } else {
                 usage_due
             };
+            due = due.min(self.last_auto_quota + auto_quota_every);
             if let Some(mascot_due) = self.model.mascot_next_due() {
                 due = due.min(mascot_due);
             }
@@ -2048,6 +2072,8 @@ fn main() {
         wake_pending,
         agy_refresh_in_flight: Arc::new(AtomicBool::new(false)),
         claude_probe_in_flight: Arc::new(AtomicBool::new(false)),
+        last_auto_quota: Instant::now(),
+        auto_quota_failures: 0,
         folder_dialog_in_flight: Arc::new(AtomicBool::new(false)),
         folder_picker: Arc::new(folder_picker::Win32FolderPicker),
         #[cfg(windows)]
@@ -3713,11 +3739,10 @@ mod tests {
         assert!(!s1_conhosts.is_empty(), "s1 conhost.exe must be observed");
 
         // 2. Close tab -> ClosedTab, process & grandchild stay alive, active_session = None, no key forward.
-        let eff = model.reduce(AppEvent::Hit {
-            target: HitTarget::TabClose(0),
-            pointer_logical: (10.0, 10.0),
-        });
-        assert_eq!(eff.damage, DamageKind::Chrome);
+        // The tab X now ends the session, so the hidden-tab state is built directly.
+        model.manager.close_tab(s1);
+        model.active_session = None;
+        model.sync_ui();
         assert_eq!(
             model.manager.session(s1).unwrap().info.state,
             SessionState::ClosedTab
@@ -3768,10 +3793,10 @@ mod tests {
             .iter()
             .position(|id| id == &s2.as_ui_id())
             .expect("s2 open tab");
-        model.reduce(AppEvent::Hit {
-            target: HitTarget::TabClose(s2_tab_idx),
-            pointer_logical: (10.0, 10.0),
-        });
+        let _ = s2_tab_idx;
+        model.manager.close_tab(s2);
+        model.active_session = Some(s1);
+        model.sync_ui();
         assert_eq!(
             model.manager.session(s2).unwrap().info.state,
             SessionState::ClosedTab
