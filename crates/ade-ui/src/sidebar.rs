@@ -33,10 +33,22 @@ pub(crate) struct SidebarLayout {
     pub new_session: Rect,
     pub search_box: Rect,
     pub attention_strip: Rect,
+    /// One rect per `Features` entry (empty while the list is empty).
+    pub feature_rows: Vec<Rect>,
     pub list_clip: Rect,
     pub footer_rect: Rect,
     pub settings_btn: Rect,
     pub rows: Vec<SidebarRowHit>,
+}
+
+const FEATURE_ROW_H: f32 = 34.0;
+
+/// Height of the Features block: one row per entry, or the single empty box.
+fn features_block_h(entries: usize) -> f32 {
+    match entries {
+        0 => FEATURE_ROW_H,
+        n => n as f32 * FEATURE_ROW_H + (n - 1) as f32 * 4.0,
+    }
 }
 
 /// Group `sessions` by `project` in order of first appearance (preserving relative order within each group).
@@ -62,8 +74,13 @@ pub(crate) fn compute_sidebar_layout(rect: Rect, state: &UiState) -> SidebarLayo
 
     // 1. Logo row
     y += 28.0 + SIDEBAR_GAP;
-    // 2. Features header + empty box
-    y += 16.0 + 8.0 + 34.0 + SIDEBAR_GAP;
+    // 2. Features header + entries (or the empty box)
+    y += 16.0 + 8.0;
+    let mut feature_rows = Vec::new();
+    for i in 0..state.features.len() {
+        feature_rows.push(Rect::new(x, y + i as f32 * (FEATURE_ROW_H + 4.0), w, FEATURE_ROW_H));
+    }
+    y += features_block_h(state.features.len()) + SIDEBAR_GAP;
     // 3. Actions: "+ Yeni oturum" + Search
     let new_session = Rect::new(x, y, w, 38.0);
     y += new_session.h + 8.0;
@@ -131,6 +148,7 @@ pub(crate) fn compute_sidebar_layout(rect: Rect, state: &UiState) -> SidebarLayo
         new_session,
         search_box,
         attention_strip,
+        feature_rows,
         list_clip,
         footer_rect,
         settings_btn,
@@ -228,22 +246,69 @@ pub fn draw_sidebar_live(
     );
     y += 16.0 + 8.0;
 
-    let empty_box = Rect::new(x, y, w, 34.0);
-    fill_rect(dl, empty_box, c.bg_kuyu, R_ROW);
-    draw_text_centered(
-        dl,
-        painter,
-        "Henüz bir şey yok",
-        empty_box.x + 12.0,
-        empty_box.y,
-        empty_box.h,
-        FONT_SMALL,
-        FontFamily::Ui,
-        Weight::Regular,
-        c.text_soluk,
-        TextAlign::Left,
-        None,
-    );
+    if state.features.is_empty() {
+        let empty_box = Rect::new(x, y, w, 34.0);
+        fill_rect(dl, empty_box, c.bg_kuyu, R_ROW);
+        draw_text_centered(
+            dl,
+            painter,
+            "Henüz bir şey yok",
+            empty_box.x + 12.0,
+            empty_box.y,
+            empty_box.h,
+            FONT_SMALL,
+            FontFamily::Ui,
+            Weight::Regular,
+            c.text_soluk,
+            TextAlign::Left,
+            None,
+        );
+    }
+    for (i, (entry, rect)) in state.features.iter().zip(&sl.feature_rows).enumerate() {
+        let im = state.motion.interaction(&HitTarget::FeatureEntry(i));
+        let vis = draw_interactive_surface(
+            dl,
+            theme,
+            *rect,
+            R_ROW,
+            c.bg_kuyu,
+            lerp_rgba(c.bg_kuyu, c.hover_yuzey, 0.55),
+            c.press_yuzey,
+            c.hover_border,
+            im,
+            0.0,
+            false,
+        );
+        let status_w = measure_width(painter, &entry.status, FONT_SMALL, FontFamily::Ui, Weight::Regular);
+        draw_text_centered(
+            dl,
+            painter,
+            &entry.label,
+            vis.x + 12.0,
+            vis.y,
+            vis.h,
+            FONT_SMALL,
+            FontFamily::Ui,
+            Weight::Bold,
+            lerp_rgba(c.text_govde, c.text_baslik, im.hover),
+            TextAlign::Left,
+            Some((vis.w - 24.0 - status_w - 8.0).max(40.0)),
+        );
+        draw_text_centered(
+            dl,
+            painter,
+            &entry.status,
+            vis.x + vis.w - 12.0,
+            vis.y,
+            vis.h,
+            FONT_SMALL,
+            FontFamily::Ui,
+            if entry.active { Weight::Bold } else { Weight::Regular },
+            if entry.active { c.accent_nane } else { c.text_soluk },
+            TextAlign::Right,
+            None,
+        );
+    }
 
     // 3. Actions: "+ Yeni oturum" + Search box
     let new_im = state.motion.interaction(&HitTarget::NewSession);

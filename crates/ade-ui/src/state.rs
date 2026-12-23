@@ -558,9 +558,21 @@ pub struct SettingsPanelData {
     pub remote_action: String,
 }
 
+/// One entry of the sidebar `Features` list (a feature the user can switch on, with its state).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeatureEntry {
+    pub label: String,
+    /// Short state shown on the right (`Kapalı`, `Bağlı`, ...).
+    pub status: String,
+    /// Highlights the status (feature is on and working).
+    pub active: bool,
+}
+
 /// Complete live UI state needed to render the Miny main window and compute hit regions.
 #[derive(Debug, Clone)]
 pub struct UiState {
+    /// Entries of the sidebar `Features` list; empty shows `Henüz bir şey yok`.
+    pub features: Vec<FeatureEntry>,
     /// Animated hover amount for minimize, maximize, and close controls.
     pub window_button_hover: [f32; 3],
     pub window_button_pressed: [bool; 3],
@@ -662,6 +674,7 @@ impl Default for UiState {
             confirm: None,
             mcp_panel: None,
             settings_panel: None,
+            features: Vec::new(),
             gpu_prompt: None,
             header_override: None,
             ram_warning_threshold_bytes: RAM_HIGH_THRESHOLD_BYTES,
@@ -829,6 +842,7 @@ impl UiState {
             confirm: None,
             mcp_panel: legacy.mcp_panel,
             settings_panel: None,
+            features: Vec::new(),
             gpu_prompt: legacy.gpu_prompt,
             header_override: Some(legacy.header),
             ram_warning_threshold_bytes: RAM_HIGH_THRESHOLD_BYTES,

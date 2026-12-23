@@ -41,6 +41,8 @@ pub enum HitTarget {
     NewTab,
     /// Left sidebar `+ Yeni oturum` button.
     NewSession,
+    /// Left sidebar `Features` list entry (by index).
+    FeatureEntry(usize),
     /// Left sidebar search input box.
     SearchBox,
     /// Left sidebar session row for `SessionId`.
@@ -237,6 +239,7 @@ impl HitTarget {
             HitTarget::TabClose(0),
             HitTarget::NewTab,
             HitTarget::NewSession,
+            HitTarget::FeatureEntry(0),
             HitTarget::SearchBox,
             HitTarget::SessionRow(sid.clone()),
             HitTarget::SessionRowMenu(sid.clone()),
@@ -378,6 +381,9 @@ fn build_hit_map<M: TextMeasure>(
     // 1. Sidebar interactive regions
     let sl = compute_sidebar_layout(layout.sidebar, state);
     map.push(sl.new_session, HitTarget::NewSession);
+    for (i, rect) in sl.feature_rows.iter().enumerate() {
+        map.push(*rect, HitTarget::FeatureEntry(i));
+    }
     map.push(sl.search_box, HitTarget::SearchBox);
     map.push(sl.attention_strip, HitTarget::AttentionStrip);
     map.push(sl.settings_btn, HitTarget::Settings);

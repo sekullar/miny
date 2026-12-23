@@ -26,7 +26,7 @@ use ade_term::alacritty_terminal::{
     term::TermMode,
 };
 use ade_ui::{
-    AgentKind, Banner, BannerTone, ColorTheme, Confirm, ContextMenu, FolderValidation, HitTarget,
+    AgentKind, Banner, BannerTone, ColorTheme, Confirm, ContextMenu, FeatureEntry, FolderValidation, HitTarget,
     MASCOT_ACTIVE_STEP_SECS, MainContent, MascotMood, MascotWalker, McpBadgeState, McpBadgeTone,
     MotionDamage, PickerFocus, QuotaDisplayMode, QuotaProviderState, ScrollMetrics, SessionEntry,
     SessionStatus, SettingsPanelData, SpringSpec, SpringState, Theme, Toast, ToastTone,
@@ -2320,6 +2320,15 @@ impl AppModel {
         if ours { action } else { None }
     }
 
+    /// The sidebar `Features` list: remote management with its current state.
+    fn build_features(&self) -> Vec<FeatureEntry> {
+        let (status, active) = match &self.remote {
+            Some(hub) => hub.short_status(crate::remote::now_ms()),
+            None => ("Kapalı".to_owned(), false),
+        };
+        vec![FeatureEntry { label: "Uzaktan yönetme".into(), status, active }]
+    }
+
     fn remote_row_status(&self, now_ms: u64) -> (String, String) {
         match &self.remote {
             Some(hub) => (hub.status_text(now_ms), hub.action_label(now_ms).to_owned()),
@@ -2928,6 +2937,7 @@ impl AppModel {
         if self.remote.is_some() {
             self.sync_remote_prompt(crate::remote::now_ms());
         }
+        self.ui.features = self.build_features();
         let closed_metadata: Vec<_> = self
             .manager
             .sessions()
@@ -5493,6 +5503,14 @@ impl AppModel {
                     self.ui.settings_panel = Some(self.build_settings_panel_data());
                 }
                 Effects::damage(DamageKind::Chrome)
+            }
+            HitTarget::FeatureEntry(_) => {
+                // The feature's controls live in Settings; the sidebar entry is the shortcut.
+                if self.ui.settings_panel.is_none() {
+                    self.reduce_hit(HitTarget::Settings, (0.0, 0.0))
+                } else {
+                    Effects::damage(DamageKind::None)
+                }
             }
             HitTarget::SettingsClose => {
                 self.ui.settings_panel = None;

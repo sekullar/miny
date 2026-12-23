@@ -55,7 +55,7 @@ pub use scrollbar::{
     scrollbar_offset_from_pointer,
 };
 pub use state::{
-    AgentKind, Banner, BannerTone, Confirm, ContextMenu, FolderValidation, LegacyUiState,
+    AgentKind, Banner, BannerTone, Confirm, ContextMenu, FeatureEntry, FolderValidation, LegacyUiState,
     McpBadgeState, McpBadgeTone, Picker, PickerFocus, QuotaDisplayMode, QuotaProviderState,
     RAM_HIGH_THRESHOLD_BYTES, SessionEntry, SessionId, SessionStatus, SettingsPanelData, Toast,
     ToastTone, format_ram_bytes,

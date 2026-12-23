@@ -146,6 +146,7 @@ pub fn open_tabs_default() -> Vec<String> {
 /// Real-data `UiState` for `01_main_code`.
 pub fn ui_state_code() -> UiState {
     UiState {
+        features: Vec::new(),
         window_button_hover: [0.0; 3],
         window_button_pressed: [false; 3],
         sessions: sessions_default_code(),

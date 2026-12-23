@@ -218,6 +218,28 @@ impl RemoteHub {
         link_label(&self.link).to_owned()
     }
 
+    /// Two words for the sidebar `Features` entry, and whether the feature is working right now.
+    pub fn short_status(&self, now_ms: u64) -> (String, bool) {
+        if self.load_failed {
+            return ("Hata".into(), false);
+        }
+        if self.pending(now_ms).is_some() {
+            return ("Onay bekliyor".into(), false);
+        }
+        if self.code_text(now_ms).is_some() {
+            return ("Kod bekliyor".into(), false);
+        }
+        if self.paired_device().is_some() {
+            return match &self.link {
+                Link::Ready { phone_online: true, .. } => ("Bağlı".into(), true),
+                Link::Ready { .. } => ("Telefon çevrimdışı".into(), false),
+                Link::PhoneixMissing | Link::Starting => ("Phoneix yok".into(), false),
+                _ => ("Bağlı değil".into(), false),
+            };
+        }
+        ("Eşleşme yok".into(), false)
+    }
+
     /// Label of the row's button, empty when nothing can be done right now.
     pub fn action_label(&self, now_ms: u64) -> &'static str {
         if self.load_failed || self.pending(now_ms).is_some() {

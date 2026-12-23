@@ -2070,6 +2070,7 @@ fn mark_target_region(target: &HitTarget, dmg: &mut MotionDamage) {
         | HitTarget::WindowClose
         | HitTarget::TitleDrag => dmg.tab_bar = true,
         HitTarget::NewSession
+        | HitTarget::FeatureEntry(_)
         | HitTarget::SearchBox
         | HitTarget::SessionRow(_)
         | HitTarget::SessionRowMenu(_)

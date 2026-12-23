@@ -1515,7 +1515,7 @@ pub fn compute_settings_panel_layout(layout: &WindowLayout) -> SettingsPanelLayo
         (Rect::default(), "Görünüm"),
         (Rect::default(), "Kota"),
         (Rect::default(), "Gelişmiş"),
-        (Rect::default(), "Araçlar ve telefon"),
+        (Rect::default(), "Araçlar ve uzaktan yönetme"),
     ];
     let mut rows = [Rect::default(); 14];
 
@@ -1814,7 +1814,7 @@ pub fn draw_settings_panel_animated(
         "Açılışta oturumları geri yükle",
         "Bitiş sesi",
         "Kurulum ve giriş",
-        "Telefon",
+        "Uzaktan yönetme",
     ];
 
     for (idx, row) in sl.rows.iter().enumerate() {
