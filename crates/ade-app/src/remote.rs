@@ -237,6 +237,7 @@ impl RemoteHub {
             status: self.status_text(now_ms),
             link_note,
             action: self.action_label(now_ms).to_owned(),
+            app_qr: false,
         }
     }
 

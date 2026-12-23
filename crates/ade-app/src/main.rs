@@ -4,6 +4,8 @@ mod clipboard;
 mod folder_path;
 mod folder_picker;
 mod ministur_parse;
+mod model_info;
+mod prompt_screen;
 mod model;
 mod remote;
 mod remote_view;
@@ -1749,7 +1751,8 @@ impl ApplicationHandler<Wake> for App {
                     || self.model.ui.context_menu.is_some()
                     || self.model.ui.mcp_panel.is_some()
                     || self.model.ui.agy_popover.is_some()
-                    || self.model.ui.claude_popover.is_some();
+                    || self.model.ui.claude_popover.is_some()
+                    || self.model.ui.codex_popover.is_some();
                 if overlay_open {
                     return;
                 }

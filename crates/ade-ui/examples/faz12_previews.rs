@@ -43,6 +43,7 @@ fn empty_ministur_state(theme: ColorTheme, agent: AgentKind, with_mascot: bool) 
     };
     state.content = MainContent::Ministur(MinisturData {
         zoom: 1.0,
+        model_label: None,
         session_meta: None,
         notices: vec!["auto mode · 1 agent".into()],
         empty_state: Some(MinisturEmptyState {
@@ -57,6 +58,7 @@ fn empty_ministur_state(theme: ColorTheme, agent: AgentKind, with_mascot: bool) 
         composer_cursor: None,
         composer_selection: None,
         attachments: Vec::new(),
+        quick_replies: Vec::new(),
         chips: Vec::new(),
         send_label: "Gönder".into(),
         scroll_offset: 0.0,

@@ -249,6 +249,7 @@ pub fn build_ministur_synthetic(painter: &mut CpuPainter, theme: &Theme) -> Buil
     state.view_mode = crate::sample::ViewMode::Ministur;
     state.content = crate::MainContent::Ministur(MinisturData {
         zoom: 1.0,
+        model_label: None,
         session_meta: Some("Claude Code · Opus · synthetic-workspace".into()),
         notices: Vec::new(),
         empty_state: None,
@@ -311,6 +312,7 @@ pub fn build_ministur_synthetic(painter: &mut CpuPainter, theme: &Theme) -> Buil
         composer_cursor: None,
         composer_selection: None,
         attachments: Vec::new(),
+        quick_replies: Vec::new(),
         chips: vec![("Dosya".into(), false)],
         send_label: "Gönder".into(),
         scroll_offset: 0.0,

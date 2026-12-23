@@ -340,6 +340,13 @@ pub enum MinisturBlock {
         summary: String,
         action: String,
     },
+    /// A numbered menu the agent waits on (question, plan or permission prompt): one button per
+    /// option; the app presses the matching digit.
+    ChoiceCard {
+        header: String,
+        question: String,
+        options: Vec<ChoiceCardOption>,
+    },
     ApprovalCard {
         command: String,
         description: String,
@@ -347,6 +354,14 @@ pub enum MinisturBlock {
         always_btn: String,
         deny_btn: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChoiceCardOption {
+    pub label: String,
+    pub description: String,
+    /// Free-text option ("Type something else").
+    pub other: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -396,6 +411,8 @@ pub struct MinisturData {
     /// Text zoom of the conversation (`1.0` = normal). The stream is laid out as if the column
     /// were `1/zoom` as wide and then drawn scaled, so every block stays proportional.
     pub zoom: f32,
+    /// Model and reasoning effort shown next to the send button (e.g. `Opus 4.6 · high`).
+    pub model_label: Option<String>,
     /// Quiet single-line session header strip (e.g. `Claude Code v2.1 · Opus · Max · C:\projeler`).
     pub session_meta: Option<String>,
     /// Quiet compact notices extracted from TUI chrome (e.g. quota limit, update, mode/agent count).
@@ -412,6 +429,8 @@ pub struct MinisturData {
     /// Attached local images/files staged inside the Ministür composer (with remove button).
     pub attachments: Vec<MinisturAttachment>,
     pub chips: Vec<(String, bool)>,
+    /// One-click replies ("Devam et", "Evet"...) shown in the composer bar when the agent waits for the user.
+    pub quick_replies: Vec<String>,
     pub send_label: String,
     /// Vertical scroll offset upward from the default position (0.0 = default).
     pub scroll_offset: f32,

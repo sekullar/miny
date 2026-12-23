@@ -182,6 +182,21 @@ pub fn active_overlay_damage_rects(
             });
         push_padded(&mut rects, compute_agy_popover_rect(layout, groups, anchor_right_x));
     }
+    if let Some(groups) = &state.codex_popover
+        && !groups.is_empty()
+    {
+        let chip_rects = compute_quota_chip_rects(painter, layout.quota_strip, &state.quota);
+        let anchor_right_x = chip_rects
+            .iter()
+            .find(|(idx, _)| *idx == 1)
+            .map(|(_, r)| r.x + r.w)
+            .or_else(|| {
+                let provider_rects =
+                    compute_quota_provider_rects(painter, layout.quota_strip, &state.quota);
+                provider_rects.get(1).map(|r| r.x + r.w)
+            });
+        push_padded(&mut rects, compute_agy_popover_rect(layout, groups, anchor_right_x));
+    }
     if let Some(groups) = &state.agy_popover
         && !groups.is_empty()
     {
@@ -729,6 +744,30 @@ where
                 let provider_rects =
                     compute_quota_provider_rects(painter, layout.quota_strip, &state.quota);
                 provider_rects.first().map(|r| r.x + r.w)
+            });
+        let pop_rect = compute_agy_popover_rect(&layout, groups, anchor_right_x);
+        draw_agy_group_popover_with_mode(
+            dl,
+            painter,
+            theme,
+            pop_rect,
+            groups,
+            state.quota_display_mode,
+        );
+    }
+
+    if let Some(groups) = &state.codex_popover
+        && !groups.is_empty()
+    {
+        let chip_rects = compute_quota_chip_rects(painter, layout.quota_strip, &state.quota);
+        let anchor_right_x = chip_rects
+            .iter()
+            .find(|(idx, _)| *idx == 1)
+            .map(|(_, r)| r.x + r.w)
+            .or_else(|| {
+                let provider_rects =
+                    compute_quota_provider_rects(painter, layout.quota_strip, &state.quota);
+                provider_rects.get(1).map(|r| r.x + r.w)
             });
         let pop_rect = compute_agy_popover_rect(&layout, groups, anchor_right_x);
         draw_agy_group_popover_with_mode(

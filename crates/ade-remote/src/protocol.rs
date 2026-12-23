@@ -69,7 +69,8 @@ impl Decision {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     List,
-    Snapshot { session: String },
+    /// `older`: first load more of the conversation's history (the phone's "older messages").
+    Snapshot { session: String, older: bool },
     Subscribe { session: String },
     Unsubscribe { session: String },
     Ack { seq: u64 },
@@ -77,6 +78,9 @@ pub enum Request {
     Events { after: u64 },
     SendMessage { session: String, text: String },
     Decide { session: String, approval: String, decision: Decision },
+    /// Pick option `number` of the numbered menu the session shows (an agent question, a plan or
+    /// permission prompt). `text` is the typed answer for a free-text option.
+    Choose { session: String, number: u8, text: Option<String> },
     Start { agent: Agent, cwd: String },
     Stop { session: String },
 }
@@ -201,7 +205,10 @@ pub fn decode_request(text: &str) -> Result<Frame, DecodeError> {
 
     let request = match op {
         "list" => Request::List,
-        "snapshot" => Request::Snapshot { session: session()? },
+        "snapshot" => Request::Snapshot {
+            session: session()?,
+            older: value.get("older").and_then(Value::as_bool).unwrap_or(false),
+        },
         "subscribe" => Request::Subscribe { session: session()? },
         "unsubscribe" => Request::Unsubscribe { session: session()? },
         "ack" => Request::Ack {
@@ -257,6 +264,31 @@ pub fn decode_request(text: &str) -> Result<Frame, DecodeError> {
                 approval,
                 decision,
             }
+        }
+        "choose" => {
+            let session = session()?;
+            let number = value
+                .get("number")
+                .and_then(Value::as_u64)
+                .filter(|n| (1..=9).contains(n))
+                .ok_or_else(|| bad(Some(id), "invalid option"))? as u8;
+            let text = match value.get("text") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let t = v.as_str().ok_or_else(|| bad(Some(id), "invalid text"))?;
+                    if t.len() > MAX_TEXT_BYTES {
+                        return Err(DecodeError {
+                            id: Some(id),
+                            error: RemoteError::new(ErrorCode::TooLarge, "text too large"),
+                        });
+                    }
+                    if t.contains('\0') {
+                        return Err(bad(Some(id), "invalid text"));
+                    }
+                    (!t.trim().is_empty()).then(|| t.to_owned())
+                }
+            };
+            Request::Choose { session, number, text }
         }
         "start" => {
             let agent = value
@@ -391,7 +423,7 @@ mod tests {
             (r#"{"v":1,"id":1,"op":"list"}"#, Request::List),
             (
                 r#"{"v":1,"id":1,"op":"snapshot","session":"s1"}"#,
-                Request::Snapshot { session: "s1".into() },
+                Request::Snapshot { session: "s1".into(), older: false },
             ),
             (
                 r#"{"v":1,"id":1,"op":"subscribe","session":"s-1_a"}"#,

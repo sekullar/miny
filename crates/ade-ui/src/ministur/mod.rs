@@ -41,7 +41,10 @@ pub const MINISTUR_INPUT_HEIGHT: f32 = 84.0;
 const MINISTUR_COMPOSER_LINE_H: f32 = 22.0;
 const MINISTUR_COMPOSER_MAX_VISIBLE_LINES: usize = 5;
 const MINISTUR_ATTACHMENT_ROW_H: f32 = 34.0;
-const STREAM_MAX_W: f32 = 860.0;
+/// Widest the conversation column gets; wide windows no longer leave large empty side strips.
+const STREAM_MAX_W: f32 = 1180.0;
+/// Breathing room kept on each side of the column.
+const STREAM_SIDE_MARGIN: f32 = 20.0;
 
 /// Compute dynamic composer height: one line of text fits a compact card, and it grows cleanly
 /// (explicit newlines and an estimate of soft wrapping) up to 5 visible lines. Adds headroom for
@@ -75,15 +78,23 @@ pub fn ministur_input_height(data: &MinisturData) -> f32 {
 pub struct MinisturHitRects {
     pub tool_rows: Vec<(usize, Rect)>,
     pub approval: Option<(Rect, Rect, Rect)>,
+    /// Option rows of the visible choice card: `(option index, rect)`.
+    pub choices: Vec<(usize, Rect)>,
     pub mascot: Option<Rect>,
     pub attachment_removes: Vec<(usize, Rect)>,
     pub scrollbar: Option<ScrollbarGeometry>,
     pub scroll_bottom: Option<Rect>,
     pub send_btn: Rect,
+    /// The model/effort label next to the send button (opens the model picker).
+    pub model_label: Option<Rect>,
+    /// Quick reply pills (`index`, rect) in the composer bar.
+    pub quick: Vec<(usize, Rect)>,
 }
 
 fn compute_column(content_rect: Rect, align_left_override: Option<f32>) -> (f32, f32) {
-    let col_w = content_rect.w.min(STREAM_MAX_W);
+    let col_w = (content_rect.w - 2.0 * STREAM_SIDE_MARGIN)
+        .max(content_rect.w.min(320.0))
+        .min(STREAM_MAX_W);
     let col_x = match align_left_override {
         Some(left_x) => left_x,
         None => content_rect.x + (content_rect.w - col_w) * 0.5,
@@ -197,6 +208,31 @@ fn compute_stream_layout<M: TextMeasure>(
 }
 
 /// Compute exact interactive hit rectangles for Ministür (tool rows, approval buttons, mascot, send button).
+/// Pill rects for `data.quick_replies`, laid out left to right after the composer chips and kept
+/// left of `right_limit`. `width(text, size, weight)` measures label text at `FONT_SMALL`.
+fn quick_reply_rects(
+    mut width: impl FnMut(&str, f32, Weight) -> f32,
+    in_rect: Rect,
+    data: &MinisturData,
+    right_limit: f32,
+) -> Vec<(usize, Rect)> {
+    let bar_y = in_rect.y + in_rect.h - 10.0 - 32.0;
+    let mut x = in_rect.x + 14.0;
+    for (label, _) in &data.chips {
+        x += width(label, FONT_SMALL, Weight::Regular) + 20.0 + 6.0;
+    }
+    let mut out = Vec::new();
+    for (idx, label) in data.quick_replies.iter().enumerate() {
+        let w = width(label, FONT_SMALL, Weight::Regular) + 20.0;
+        if x + w > right_limit - 8.0 {
+            break;
+        }
+        out.push((idx, Rect::new(x, bar_y + 1.0, w, 30.0)));
+        x += w + 6.0;
+    }
+    out
+}
+
 pub(crate) fn compute_ministur_hit_rects<M: TextMeasure>(
     measurer: &mut M,
     content_rect: Rect,
@@ -210,6 +246,7 @@ pub(crate) fn compute_ministur_hit_rects<M: TextMeasure>(
 
     let mut tool_rows = Vec::new();
     let mut approval = None;
+    let mut choices: Vec<(usize, Rect)> = Vec::new();
     let z = stream_zoom(data);
     let col_w_v = col_w / z;
 
@@ -241,6 +278,12 @@ pub(crate) fn compute_ministur_hit_rects<M: TextMeasure>(
                         ) + 4.0;
                     }
                 }
+                MinisturBlock::ChoiceCard { header, question, options } => {
+                    let (_, rows) = cards::choice_card_layout(measurer, block_rect_v, header, question, options);
+                    for (idx, r) in rows.into_iter().enumerate() {
+                        choices.push((idx, zoom_rect(r, (col_x, y), z)));
+                    }
+                }
                 MinisturBlock::ApprovalCard {
                     description,
                     allow_btn,
@@ -269,6 +312,16 @@ pub(crate) fn compute_ministur_hit_rects<M: TextMeasure>(
     let bar_y = in_rect.y + in_rect.h - 10.0 - 32.0;
     let send_w = measurer.text_width(&data.send_label, FONT_SMALL, FontFamily::Ui, Weight::Bold) + 32.0;
     let send_btn = Rect::new(in_rect.x + in_rect.w - 14.0 - send_w, bar_y, send_w, 32.0);
+    let model_label = data.model_label.as_deref().map(|l| {
+        let w = measurer.text_width(l, FONT_SMALL - 0.5, FontFamily::Ui, Weight::Regular);
+        Rect::new(send_btn.x - 8.0 - w - 6.0, send_btn.y, w + 12.0, send_btn.h)
+    });
+    let quick = quick_reply_rects(
+        |t, f, w| measurer.text_width(t, f, FontFamily::Ui, w),
+        in_rect,
+        data,
+        model_label.map_or(send_btn.x, |r| r.x),
+    );
     let mascot = data.mascot_agent.map(|_| {
         let stage = compute_mascot_stage_rect(content_rect, col_x, col_w);
         compute_mascot_hit_rect(stage, mascot_pose.unwrap_or_default())
@@ -317,11 +370,14 @@ pub(crate) fn compute_ministur_hit_rects<M: TextMeasure>(
     MinisturHitRects {
         tool_rows,
         approval,
+        choices,
         mascot,
         attachment_removes,
         scrollbar,
         scroll_bottom,
         send_btn,
+        model_label,
+        quick,
     }
 }
 
@@ -1031,7 +1087,11 @@ fn draw_ministur_composer(
     // Chip bar + "Gönder" button
     let bar_y = in_rect.y + in_rect.h - 10.0 - 32.0;
     let mut cx = in_rect.x + 14.0;
-    if data.chips.is_empty() {
+    // Model and effort sit right before the send button.
+    let model_w = data.model_label.as_deref().map_or(0.0, |l| {
+        measure_width(painter, l, FONT_SMALL - 0.5, FontFamily::Ui, Weight::Regular) + 14.0
+    });
+    if data.chips.is_empty() && data.quick_replies.is_empty() {
         draw_text_centered(
             dl,
             painter,
@@ -1044,7 +1104,7 @@ fn draw_ministur_composer(
             Weight::Regular,
             c.text_en_soluk,
             TextAlign::Left,
-            Some((in_rect.w - 150.0).max(60.0)),
+            Some((in_rect.w - 150.0 - model_w).max(60.0)),
         );
     } else {
         for (label, active) in &data.chips {
@@ -1071,6 +1131,37 @@ fn draw_ministur_composer(
             cx += cw + 6.0;
         }
     }
+    let quick_limit = (in_rect.x + in_rect.w - 14.0 - model_w - 70.0).max(cx);
+    for (idx, rect) in quick_reply_rects(
+        |t, f, w| measure_width(painter, t, f, FontFamily::Ui, w),
+        in_rect,
+        data,
+        quick_limit,
+    ) {
+        let hover = motion.map(|m| m.interaction(&HitTarget::MinisturQuick(idx)).hover).unwrap_or(0.0);
+        fill_rect_stroked(
+            dl,
+            rect,
+            lerp_rgba(c.bg_blok, c.bg_chip_aktif, hover),
+            R_SMALL_BTN,
+            with_alpha(c.line_iz, 0.9),
+            1.0,
+        );
+        draw_text_centered(
+            dl,
+            painter,
+            &data.quick_replies[idx],
+            rect.x + rect.w * 0.5,
+            rect.y,
+            rect.h,
+            FONT_SMALL,
+            FontFamily::Ui,
+            Weight::Regular,
+            lerp_rgba(c.text_soluk, c.text_govde, hover),
+            TextAlign::Center,
+            None,
+        );
+    }
 
     let send_w = measure_width(
         painter,
@@ -1080,6 +1171,30 @@ fn draw_ministur_composer(
         Weight::Bold,
     ) + 32.0;
     let send_rect = Rect::new(in_rect.x + in_rect.w - 14.0 - send_w, bar_y, send_w, 32.0);
+    if let Some(label) = data.model_label.as_deref() {
+        let label_x = send_rect.x - 8.0 - (model_w - 14.0);
+        // Only when it does not run into the chips on the left.
+        if label_x > cx + 8.0 {
+            // Clicking it opens the agent's own model picker, so it brightens on hover.
+            let hover = motion
+                .map(|m| m.interaction(&HitTarget::MinisturModel).hover)
+                .unwrap_or(0.0);
+            draw_text_centered(
+                dl,
+                painter,
+                label,
+                label_x,
+                bar_y,
+                32.0,
+                FONT_SMALL - 0.5,
+                FontFamily::Ui,
+                Weight::Regular,
+                lerp_rgba(c.text_soluk, c.text_govde, hover),
+                TextAlign::Left,
+                Some(model_w - 14.0 + 2.0),
+            );
+        }
+    }
     let send_im = motion
         .map(|m| m.interaction(&HitTarget::MinisturSend))
         .unwrap_or(InteractiveMotion::REST);
@@ -1147,5 +1262,46 @@ mod zoom_tests {
         let mut weird = ministur_main();
         weird.zoom = f32::NAN;
         assert!(compute_ministur_scroll_metrics_approx(content, &weird, None).1.total.is_finite());
+    }
+
+    #[test]
+    fn a_choice_card_gets_one_stacked_hit_row_per_option_at_any_zoom() {
+        use crate::sample::{ChoiceCardOption, MinisturBlock};
+        let content = Rect::new(300.0, 60.0, 900.0, 560.0);
+        let input = Rect::new(300.0, 630.0, 900.0, 80.0);
+        let opt = |l: &str, d: &str| ChoiceCardOption { label: l.into(), description: d.into(), other: false };
+        for zoom in [1.0, 1.4] {
+            let mut data = ministur_main();
+            data.blocks = vec![MinisturBlock::ChoiceCard {
+                header: "Ask".into(),
+                question: "Hangi renk?".into(),
+                options: vec![opt("Red", "kirmizi"), opt("Blue", ""), opt("Green", "")],
+            }];
+            data.zoom = zoom;
+            let rects = compute_ministur_hit_rects(&mut crate::layout::ApproxMeasure, content, input, &data, None, None);
+            assert_eq!(rects.choices.len(), 3, "zoom {zoom}");
+            assert!(rects.choices.windows(2).all(|w| w[0].1.y + w[0].1.h <= w[1].1.y + 0.5));
+            assert!(rects.choices.iter().all(|(_, r)| r.x >= content.x && r.x + r.w <= content.x + content.w));
+            assert_eq!(rects.choices.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1, 2]);
+        }
+    }
+
+    #[test]
+    fn quick_reply_pills_sit_in_the_bar_left_of_the_model_label_without_overlap() {
+        let content = Rect::new(300.0, 60.0, 900.0, 560.0);
+        let input = Rect::new(300.0, 630.0, 900.0, 80.0);
+        let mut data = ministur_main();
+        data.model_label = Some("Opus 5.6 · high".into());
+        data.quick_replies = vec!["Devam et".into(), "Evet".into(), "Hayır".into(), "Tamam".into()];
+        let r = compute_ministur_hit_rects(&mut crate::layout::ApproxMeasure, content, input, &data, None, None);
+        assert_eq!(r.quick.len(), 4);
+        let label = r.model_label.expect("label");
+        assert!(r.quick.windows(2).all(|w| w[0].1.x + w[0].1.w <= w[1].1.x));
+        assert!(r.quick.iter().all(|(_, q)| q.x + q.w <= label.x));
+        // A narrow window drops pills instead of overlapping the label.
+        let narrow = Rect::new(300.0, 630.0, 220.0, 80.0);
+        let content = Rect::new(300.0, 60.0, 220.0, 560.0);
+        let r = compute_ministur_hit_rects(&mut crate::layout::ApproxMeasure, content, narrow, &data, None, None);
+        assert!(r.quick.len() < 4);
     }
 }

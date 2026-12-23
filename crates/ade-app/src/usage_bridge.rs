@@ -45,6 +45,7 @@ pub fn usage_to_ui_quota_with_options(
         tz_offset_secs,
         agy_popover_open,
         false,
+        false,
         claude_from_cache,
         agy_from_cache,
         None,
@@ -59,6 +60,7 @@ pub fn usage_to_ui_quota_full(
     tz_offset_secs: i64,
     agy_popover_open: bool,
     claude_popover_open: bool,
+    codex_popover_open: bool,
     claude_from_cache: bool,
     agy_from_cache: bool,
     claude_error_hint: Option<&str>,
@@ -72,7 +74,7 @@ pub fn usage_to_ui_quota_full(
             claude_from_cache,
             claude_error_hint,
         ),
-        codex_to_ui(usage.codex.as_ref(), now_epoch, tz_offset_secs),
+        codex_to_ui(usage.codex.as_ref(), now_epoch, tz_offset_secs, codex_popover_open),
         agy_to_ui(
             usage.agy.as_ref(),
             now_epoch,
@@ -412,6 +414,7 @@ fn codex_to_ui(
     snap: Option<&CodexSnapshot>,
     now_epoch: i64,
     tz_offset_secs: i64,
+    popover_open: bool,
 ) -> QuotaProviderState {
     let Some(c) = snap else {
         return QuotaProviderState::unknown(Provider::Codex);
@@ -432,8 +435,52 @@ fn codex_to_ui(
         note,
         note_stale: stale,
         info_text: None,
-        chip: None,
+        // A chevron opens the full popover (both windows) when there is more than one window.
+        chip: c.secondary_quota.is_some().then(|| QuotaChipData {
+            label: String::new(),
+            pct_text: String::new(),
+            open: popover_open,
+        }),
     })
+}
+
+/// Codex popover: the 5-hour and weekly windows with reset countdowns (plus context room).
+pub fn usage_to_codex_popover(
+    snap: Option<&CodexSnapshot>,
+    now_epoch: i64,
+) -> Option<Vec<AgyPopoverGroup>> {
+    let c = snap?;
+    let primary = c.primary_quota.as_ref()?;
+    c.secondary_quota.as_ref()?;
+    let stale = c.is_stale(now_epoch, CODEX_STALE_SECS);
+    let mut bars = vec![bar_from_window(
+        codex_window_label(primary.window_minutes),
+        Some(primary),
+        now_epoch,
+        stale,
+    )];
+    if let Some(sec) = c.secondary_quota.as_ref() {
+        bars.push(bar_from_window(
+            codex_window_label(sec.window_minutes),
+            Some(sec),
+            now_epoch,
+            stale,
+        ));
+    }
+    let hint = if stale {
+        match c.updated_at_epoch {
+            Some(ts) => format!("eski · {}", format_age_short_tr(ts, now_epoch)),
+            None => "eski".to_owned(),
+        }
+    } else {
+        "5 saatlik ve haftalık limit".to_owned()
+    };
+    Some(vec![AgyPopoverGroup {
+        name: "Codex".to_owned(),
+        hint,
+        active: true,
+        bars,
+    }])
 }
 
 fn agy_group_bars(

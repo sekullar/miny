@@ -81,6 +81,88 @@ fn finish(id: &str, mode: &str, seq: u64, blocks: Vec<Value>, approval: Option<(
     ])
 }
 
+/// Live state for the phone: what the agent is doing right now (`working`, Claude's own spinner
+/// text), the mascot `mood` (`working` / `waiting` / `idle`), the current todo list and whether
+/// older history can still be loaded.
+/// `"working":str|null, "mood":str, "todos":[{"t","s"}], "older":bool`
+pub fn with_live(
+    mut snapshot: Value,
+    working: Option<String>,
+    mood: &str,
+    todos: &[(String, String)],
+    older: bool,
+) -> Value {
+    if let Value::Object(entries) = &mut snapshot {
+        entries.push(("working".to_owned(), working.map_or(Value::Null, |w| Value::str(clip(&w, 160)))));
+        entries.push(("mood".to_owned(), Value::str(mood)));
+        let todos = todos
+            .iter()
+            .take(20)
+            .map(|(t, s)| Value::object(vec![("t", Value::str(clip(t, 160))), ("s", Value::str(s.clone()))]))
+            .collect();
+        entries.push(("todos".to_owned(), Value::Array(todos)));
+        entries.push(("older".to_owned(), Value::Bool(older)));
+    }
+    snapshot
+}
+
+/// The newest todo list written by the agent (`TodoWrite`).
+pub fn latest_todos(items: &VecDeque<Item>) -> Vec<(String, String)> {
+    items
+        .iter()
+        .rev()
+        .find_map(|i| match &i.kind {
+            ItemKind::ToolUse { info, .. } if !info.todos.is_empty() => Some(info.todos.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// Add the session's model/effort label (`Opus 4.6 · high`) to a snapshot.
+pub fn with_model(mut snapshot: Value, label: Option<String>) -> Value {
+    if let (Value::Object(entries), Some(label)) = (&mut snapshot, label) {
+        entries.push(("model".to_owned(), Value::str(clip(&label, 60))));
+    }
+    snapshot
+}
+
+/// Add the numbered menu the session shows (an agent question, plan or permission prompt) as
+/// `"prompt":{"header","question","options":[{"n","label","desc","other"}]}`. While a menu is up
+/// it replaces the generic approval card (its digits are the only reliable way to answer).
+pub fn with_prompt(mut snapshot: Value, prompt: Option<&crate::prompt_screen::ChoicePrompt>) -> Value {
+    let Value::Object(entries) = &mut snapshot else {
+        return snapshot;
+    };
+    let Some(p) = prompt else {
+        entries.push(("prompt".to_owned(), Value::Null));
+        return snapshot;
+    };
+    let options = p
+        .options
+        .iter()
+        .map(|o| {
+            Value::object(vec![
+                ("n", Value::uint(u64::from(o.number))),
+                ("label", Value::str(clip(&o.label, 200))),
+                ("desc", Value::str(clip(&o.description, 300))),
+                ("other", Value::Bool(o.other)),
+            ])
+        })
+        .collect();
+    let prompt = Value::object(vec![
+        ("header", p.header.as_deref().map_or(Value::Null, |h| Value::str(clip(h, 80)))),
+        ("question", Value::str(clip(&p.question, 600))),
+        ("options", Value::Array(options)),
+    ]);
+    for (key, value) in entries.iter_mut() {
+        if key == "approval" {
+            *value = Value::Null;
+        }
+    }
+    entries.push(("prompt".to_owned(), prompt));
+    snapshot
+}
+
 /// Snapshot from a Claude transcript.
 pub fn from_transcript(id: &str, items: &VecDeque<Item>, waiting: bool, budget: usize) -> Value {
     let mut blocks = Vec::new();
@@ -130,6 +212,38 @@ mod tests {
             name: name.into(),
             info: ToolInfo { target: target.into(), ..ToolInfo::default() },
         }
+    }
+
+    #[test]
+    fn live_state_carries_the_spinner_mood_todos_and_older_flag() {
+        let todos = vec![("Fix it".to_owned(), "in_progress".to_owned()), ("Test".to_owned(), "pending".to_owned())];
+        let v = with_live(from_terminal("s1", "x", false, 10_000), Some("Bamboozling… · 3 sn".into()), "working", &todos, true);
+        assert_eq!(v.get("working").and_then(Value::as_str), Some("Bamboozling… · 3 sn"));
+        assert_eq!(v.get("mood").and_then(Value::as_str), Some("working"));
+        assert_eq!(v.get("older").and_then(Value::as_bool), Some(true));
+        let Some(Value::Array(t)) = v.get("todos") else { panic!() };
+        assert_eq!(t.len(), 2);
+        assert_eq!(t[0].get("s").and_then(Value::as_str), Some("in_progress"));
+        let idle = with_live(from_terminal("s1", "x", false, 10_000), None, "idle", &[], false);
+        assert_eq!(idle.get("working"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn a_menu_becomes_a_prompt_and_replaces_the_approval_card() {
+        let screen = "Ask · Renk\n  Hangi renk?\n  ❯ 1. Red\n       Kırmızı\n    2. Blue\n    3. Type something else\n  ↑/↓ to navigate · enter to select · esc to cancel";
+        let prompt = crate::prompt_screen::parse_choice_prompt(screen).unwrap();
+        let base = from_terminal("s1", screen, true, 10_000);
+        assert!(base.get("approval").is_some_and(|a| *a != Value::Null));
+        let v = with_prompt(base, Some(&prompt));
+        assert_eq!(v.get("approval"), Some(&Value::Null));
+        let p = v.get("prompt").unwrap();
+        assert_eq!(p.get("question").and_then(Value::as_str), Some("Hangi renk?"));
+        let Some(Value::Array(options)) = p.get("options") else { panic!() };
+        assert_eq!(options.len(), 3);
+        assert_eq!(options[2].get("other").and_then(Value::as_bool), Some(true));
+        assert_eq!(options[0].get("n").and_then(Value::as_u64), Some(1));
+        let none = with_prompt(from_terminal("s1", "x", false, 10_000), None);
+        assert_eq!(none.get("prompt"), Some(&Value::Null));
     }
 
     #[test]

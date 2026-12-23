@@ -93,6 +93,8 @@ pub enum HitTarget {
     RemotePanel,
     /// Remote-management pop-up close chip.
     RemoteClose,
+    /// Remote pop-up chip: show / hide the phone app download QR code.
+    RemoteGetApp,
     /// Settings panel terminal font scale step (`-1` decrease, `+1` increase).
     SettingsFontStep(i8),
     /// Settings panel `"Claude durum ve kota okuma"` toggle.
@@ -119,6 +121,12 @@ pub enum HitTarget {
     MinisturApproveAlways,
     /// Ministür approval card `"Reddet"` button.
     MinisturApproveDeny,
+    /// Ministür composer model/effort label: opens the agent's model picker.
+    MinisturModel,
+    /// Ministür composer quick reply pill `idx` (sends its text at once).
+    MinisturQuick(usize),
+    /// Ministür choice card option `idx` (0-based; the agent's menu number is `idx + 1`).
+    MinisturChoice(usize),
     /// Roaming Ministür mascot sprite (click to pet / jump / wake from sleep).
     MinisturMascot,
     /// Remove button (`×`) on attached image/file chip `idx` in the Ministür composer.
@@ -249,6 +257,7 @@ impl HitTarget {
             HitTarget::FeatureEntry(0),
             HitTarget::RemotePanel,
             HitTarget::RemoteClose,
+            HitTarget::RemoteGetApp,
             HitTarget::SearchBox,
             HitTarget::SessionRow(sid.clone()),
             HitTarget::SessionRowMenu(sid.clone()),
@@ -286,6 +295,9 @@ impl HitTarget {
             HitTarget::MinisturApproveAllow,
             HitTarget::MinisturApproveAlways,
             HitTarget::MinisturApproveDeny,
+            HitTarget::MinisturChoice(0),
+            HitTarget::MinisturModel,
+            HitTarget::MinisturQuick(0),
             HitTarget::MinisturMascot,
             HitTarget::MinisturAttachmentRemove(0),
             HitTarget::TerminalScrollBottom,
@@ -496,6 +508,15 @@ fn build_hit_map<M: TextMeasure>(
             map.push(always, HitTarget::MinisturApproveAlways);
             map.push(deny, HitTarget::MinisturApproveDeny);
         }
+        for (idx, r) in hits.quick {
+            map.push(r, HitTarget::MinisturQuick(idx));
+        }
+        if let Some(r) = hits.model_label {
+            map.push(r, HitTarget::MinisturModel);
+        }
+        for (idx, r) in hits.choices {
+            map.push(r, HitTarget::MinisturChoice(idx));
+        }
         if let Some(mascot_r) = hits.mascot {
             map.push(mascot_r, HitTarget::MinisturMascot);
         }
@@ -558,6 +579,18 @@ fn build_hit_map<M: TextMeasure>(
             .find(|(idx, _)| *idx == 0)
             .map(|(_, r)| r.x + r.w)
             .or_else(|| quota_rects.first().map(|r| r.x + r.w));
+        let pop_rect = compute_agy_popover_rect(layout, groups, anchor_right_x);
+        map.push(pop_rect, HitTarget::QuotaPopover);
+    }
+
+    if let Some(groups) = &state.codex_popover
+        && !groups.is_empty()
+    {
+        let anchor_right_x = chip_rects
+            .iter()
+            .find(|(idx, _)| *idx == 1)
+            .map(|(_, r)| r.x + r.w)
+            .or_else(|| quota_rects.get(1).map(|r| r.x + r.w));
         let pop_rect = compute_agy_popover_rect(layout, groups, anchor_right_x);
         map.push(pop_rect, HitTarget::QuotaPopover);
     }
@@ -690,7 +723,8 @@ fn build_hit_map<M: TextMeasure>(
         map.push(rl.card, HitTarget::RemotePanel);
         map.push(rl.close_btn, HitTarget::RemoteClose);
         map.push(rl.toggle, HitTarget::SettingsRemoteToggle);
-        if !panel.action.is_empty() && !matches!(panel.stage, crate::state::RemoteStage::Off) {
+        map.push(rl.get_app, HitTarget::RemoteGetApp);
+        if !panel.app_qr && !panel.action.is_empty() && !matches!(panel.stage, crate::state::RemoteStage::Off) {
             map.push(rl.action, HitTarget::SettingsRemoteAction);
         }
     }

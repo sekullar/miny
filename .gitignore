@@ -6,3 +6,4 @@ installer/*.exe
 installer/*.zip
 installer/portable/
 
+installer/*.apk

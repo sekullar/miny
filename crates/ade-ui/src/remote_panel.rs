@@ -28,6 +28,8 @@ const PAD: f32 = 20.0;
 pub struct RemotePanelLayout {
     pub card: Rect,
     pub close_btn: Rect,
+    /// Chip next to `Esc`: phone app download QR.
+    pub get_app: Rect,
     pub toggle_row: Rect,
     pub toggle: Rect,
     pub stage: Rect,
@@ -40,12 +42,13 @@ pub fn compute_remote_panel_layout(layout: &WindowLayout) -> RemotePanelLayout {
     let x = card.x + PAD;
     let w = card.w - PAD * 2.0;
     let close_btn = Rect::new(card.x + card.w - PAD - 40.0, card.y + PAD + 2.0, 40.0, 20.0);
+    let get_app = Rect::new(close_btn.x - 8.0 - 128.0, close_btn.y, 128.0, 20.0);
     let toggle_row = Rect::new(x, card.y + 78.0, w, 48.0);
     let toggle = Rect::new(toggle_row.x + toggle_row.w - 12.0 - 74.0, toggle_row.y + 10.0, 74.0, 28.0);
     let footer = Rect::new(x, card.y + card.h - PAD - 38.0, w, 38.0);
     let stage = Rect::new(x, toggle_row.y + toggle_row.h + 10.0, w, footer.y - 12.0 - (toggle_row.y + toggle_row.h + 10.0));
     let action = Rect::new(stage.x + 16.0, stage.y + stage.h - 16.0 - 38.0, stage.w - 32.0, 38.0);
-    RemotePanelLayout { card, close_btn, toggle_row, toggle, stage, action, footer }
+    RemotePanelLayout { card, close_btn, get_app, toggle_row, toggle, stage, action, footer }
 }
 
 /// Split the code into two centered lines of equal length (`AAAQ-EAYE-…`).
@@ -56,7 +59,43 @@ fn code_lines(code: &str) -> (String, String) {
 }
 
 fn has_action(data: &RemotePanelData) -> bool {
-    !data.action.is_empty() && !matches!(data.stage, RemoteStage::Off)
+    !data.app_qr && !data.action.is_empty() && !matches!(data.stage, RemoteStage::Off)
+}
+
+/// Where the latest phone app is published (same file name in every release).
+pub const APP_DOWNLOAD_URL: &str = "https://github.com/sekullar/miny/releases/latest/download/Miny-Mobile.apk";
+
+/// Dark modules of the QR code for `text` (`size × size`, row-major), `None` if it does not fit.
+pub fn qr_modules(text: &str) -> Option<(usize, Vec<bool>)> {
+    let qr = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium).ok()?;
+    let n = qr.size();
+    let cells = (0..n).flat_map(|y| (0..n).map(move |x| (x, y))).map(|(x, y)| qr.get_module(x, y)).collect();
+    Some((n as usize, cells))
+}
+
+/// QR box (always black on white, so any phone camera reads it on every theme) and caption.
+fn draw_app_qr(dl: &mut DisplayList, painter: &mut CpuPainter, theme: &Theme, s: Rect) {
+    let c = &theme.colors;
+    let ix = s.x + 16.0;
+    let box_px = 176.0_f32;
+    let boxr = Rect::new(ix, s.y + 16.0, box_px, box_px);
+    fill_rect(dl, boxr, crate::theme::QR_LIGHT, R_ROW);
+    if let Some((n, cells)) = qr_modules(APP_DOWNLOAD_URL) {
+        let cell = (box_px / (n as f32 + 4.0)).floor().max(1.0);
+        let ox = boxr.x + ((box_px - cell * n as f32) * 0.5).floor();
+        let oy = boxr.y + ((box_px - cell * n as f32) * 0.5).floor();
+        let black = crate::theme::QR_DARK;
+        for (i, dark) in cells.iter().enumerate() {
+            if *dark {
+                fill_rect(dl, Rect::new(ox + (i % n) as f32 * cell, oy + (i / n) as f32 * cell, cell, cell), black, 0.0);
+            }
+        }
+    }
+    let tx = boxr.x + box_px + 16.0;
+    let tw = s.x + s.w - 16.0 - tx;
+    draw_text_centered(dl, painter, "Telefona indir", tx, boxr.y, 24.0, FONT_BODY, FontFamily::Ui, Weight::Bold, c.text_baslik, TextAlign::Left, Some(tw));
+    para(dl, painter, "Telefonun kamerasıyla okut, indirilen dosyayı aç ve kur. Bilinmeyen kaynak izni istenirse ver.", tx, tw, boxr.y + 30.0, c.text_soluk, false);
+    para(dl, painter, "Sonra bu pencerede açıp Telefonu eşleştir de.", tx, tw, boxr.y + 30.0 + 19.0 * 4.0 + 6.0, c.text_en_soluk, false);
 }
 
 pub fn draw_remote_panel(
@@ -106,12 +145,20 @@ pub fn draw_remote_panel(
         TextAlign::Center, None,
     );
 
+    // Download chip beside `Esc`
+    let g_im = im(HitTarget::RemoteGetApp);
+    let g = draw_interactive_surface(dl, theme, pl.get_app, R_BADGE, if data.app_qr { c.accent_nane_zemin } else { c.bg_chip_aktif }, c.hover_yuzey, c.press_yuzey, c.hover_border, g_im, 0.0, false);
+    draw_text_centered(dl, painter, if data.app_qr { "Geri" } else { "Uygulamayı indir" }, g.x + g.w * 0.5, g.y, g.h, FONT_SMALL, FontFamily::Ui, Weight::Regular, lerp_rgba(c.text_soluk, c.text_baslik, g_im.hover), TextAlign::Center, None);
+
     // Stage card
     let s = pl.stage;
     fill_rect(dl, s, c.bg_blok, R_ROW);
     let ix = s.x + 16.0;
     let iw = s.w - 32.0;
     let mut y = s.y + 16.0;
+    if data.app_qr {
+        draw_app_qr(dl, painter, theme, s);
+    } else {
     match &data.stage {
         RemoteStage::Off => {
             let cx = s.x + s.w * 0.5;
@@ -181,6 +228,7 @@ pub fn draw_remote_panel(
             para(dl, painter, text, ix, iw, y, c.text_soluk, true);
         }
     }
+    }
 
     // Main button (pairing / cancel / remove)
     if has_action(data) {
@@ -226,5 +274,21 @@ fn para(dl: &mut DisplayList, painter: &mut CpuPainter, text: &str, x: f32, w: f
         let (px, align) = if center { (x + w * 0.5, TextAlign::Center) } else { (x, TextAlign::Left) };
         draw_text_centered(dl, painter, &line, px, y, 19.0, FONT_SMALL, FontFamily::Ui, Weight::Regular, color, align, None);
         y += 19.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_download_qr_encodes_the_release_url_and_fits_the_box() {
+        let (n, cells) = qr_modules(APP_DOWNLOAD_URL).expect("qr");
+        assert_eq!(cells.len(), n * n);
+        // The three finder patterns have dark corners.
+        assert!(cells[0] && cells[n - 1] && cells[(n - 1) * n]);
+        // 4 px per module, 2 modules of quiet space on every side, inside the 176 px box.
+        assert!(n + 4 <= 44, "QR of {n} modules would need modules under 4 px");
+        assert!(APP_DOWNLOAD_URL.ends_with("/releases/latest/download/Miny-Mobile.apk"));
     }
 }

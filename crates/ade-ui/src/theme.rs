@@ -785,6 +785,10 @@ pub const FONT_LOGO: f32 = 18.0;
 pub const FONT_SESSION_TITLE: f32 = 16.0;
 pub const FONT_MINISTUR_BODY: f32 = 15.0;
 pub const FONT_BODY: f32 = 14.0;
+/// QR codes are always black on white so any camera reads them on every theme.
+pub const QR_LIGHT: Rgba = Rgba::rgb(255, 255, 255);
+pub const QR_DARK: Rgba = Rgba::rgb(0, 0, 0);
+
 pub const FONT_SMALL: f32 = 13.0;
 pub const FONT_TERMINAL: f32 = 13.5;
 pub const FONT_MONO_SMALL: f32 = 13.0;

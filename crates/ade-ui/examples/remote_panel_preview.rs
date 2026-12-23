@@ -6,7 +6,7 @@ use ade_core::{CpuPainter, Damage, DisplayList};
 use ade_ui::{ColorTheme, FeatureEntry, RemotePanelData, RemoteStage, Theme};
 
 fn data(stage: RemoteStage, status: &str, note: &str, action: &str) -> RemotePanelData {
-    RemotePanelData { stage, status: status.into(), link_note: note.into(), action: action.into() }
+    RemotePanelData { stage, status: status.into(), link_note: note.into(), action: action.into(), app_qr: false }
 }
 
 fn main() {
@@ -20,6 +20,7 @@ fn main() {
         ("code", data(RemoteStage::Code("AAAQ-EAYE-DEMB-QGAZ-DSNB-VGM4-B4".into()), "Telefondan kod bekleniyor", "Phoneix bağlı (Tailscale)", "İptal"), "Kod bekliyor", false),
         ("approval", data(RemoteStage::Approval("Galaxy A36".into()), "Onay bekliyor", "Phoneix bağlı", ""), "Onay bekliyor", false),
         ("paired", data(RemoteStage::Paired { name: "Galaxy A36".into(), online: true }, "Bağlı (Tailscale)", "Phoneix bağlı (Tailscale)", "Kaldır"), "Bağlı", true),
+        ("qr", RemotePanelData { app_qr: true, ..data(RemoteStage::Ready, "Eşleşmiş telefon yok", "Phoneix bağlı", "Eşleştir") }, "Eşleşme yok", false),
         ("problem", data(RemoteStage::Problem("Eşleşme kaydı okunamadı.".into()), "Kayıt dosyası okunamadı", "Phoneix çalışmıyor; telefonla bağlantı için açık olması gerekir.", ""), "Hata", false),
     ];
     for (name, panel, status, active) in cases {

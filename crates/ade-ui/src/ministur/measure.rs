@@ -1,4 +1,4 @@
-use ade_core::{FontFamily, Weight};
+use ade_core::{FontFamily, Rect, Weight};
 
 use crate::layout::TextMeasure;
 use crate::sample::{MinisturBlock, SpanKind, StyledSpan};
@@ -238,6 +238,14 @@ fn height_key(measurer_id: u8, col_w: f32, block: &MinisturBlock) -> u64 {
             more_label.is_empty().hash(&mut h);
         }
         MinisturBlock::ApprovalCard { description, .. } => description.hash(&mut h),
+        MinisturBlock::ChoiceCard { header, question, options } => {
+            header.hash(&mut h);
+            question.hash(&mut h);
+            for o in options {
+                o.label.hash(&mut h);
+                o.description.hash(&mut h);
+            }
+        }
         MinisturBlock::Thinking(_)
         | MinisturBlock::DelegationSent { .. }
         | MinisturBlock::DelegationReturned { .. }
@@ -451,6 +459,9 @@ fn measure_block_height_uncached<M: TextMeasure>(
         MinisturBlock::DelegationSent { .. }
         | MinisturBlock::DelegationReturned { .. }
         | MinisturBlock::DelegationError { .. } => 44.0,
+        MinisturBlock::ChoiceCard { header, question, options } => {
+            super::cards::choice_card_layout(measurer, Rect::new(0.0, 0.0, col_w, 0.0), header, question, options).0
+        }
         MinisturBlock::ApprovalCard { description, .. } => {
             let lines = wrap_lines_measured(
                 measurer,

@@ -5,10 +5,10 @@ use crate::layout::{TextMeasure, measure_width};
 use crate::motion::{InteractiveMotion, UiMotionState, lerp_rgba};
 use crate::primitives::{
     draw_ai_icon_centered, draw_icon, draw_interactive_surface, draw_text_centered, fill_circle,
-    fill_rect,
+    fill_rect, fill_rect_stroked,
 };
-use crate::sample::{DelegationBlockStatus, Provider};
-use crate::theme::{FONT_BODY, FONT_MONO_SMALL, FONT_SMALL, R_CARD, R_MED_BTN, Theme};
+use crate::sample::{ChoiceCardOption, DelegationBlockStatus, Provider};
+use crate::theme::{FONT_BODY, FONT_MONO_SMALL, FONT_SMALL, R_CARD, R_MED_BTN, Theme, with_alpha};
 
 use super::measure::wrap_lines_measured;
 
@@ -313,6 +313,99 @@ pub(super) fn compute_approval_button_rects<M: TextMeasure>(
         measurer.text_width(deny_btn, FONT_SMALL, FontFamily::Ui, Weight::Regular) + 24.0;
     let deny_rect = Rect::new(always_rect.x + always_rect.w + 8.0, y, deny_w, 32.0);
     (allow_rect, always_rect, deny_rect)
+}
+
+/// Geometry of a choice card laid out in `rect`'s width: total height and one row per option.
+/// Shared by measuring, drawing and hit-testing so they always agree.
+pub(super) fn choice_card_layout<M: TextMeasure>(
+    measurer: &mut M,
+    rect: Rect,
+    header: &str,
+    question: &str,
+    options: &[ChoiceCardOption],
+) -> (f32, Vec<Rect>) {
+    let inner_w = (rect.w - 28.0).max(80.0);
+    let mut y = rect.y + 12.0;
+    if !header.is_empty() {
+        y += 18.0;
+    }
+    let q_lines = wrap_lines_measured(measurer, question, inner_w, FONT_BODY, FontFamily::Ui, Weight::Bold);
+    y += q_lines.len().max(1) as f32 * 21.0 + 10.0;
+    let mut rows = Vec::with_capacity(options.len());
+    for o in options {
+        let desc_lines = if o.description.is_empty() {
+            0
+        } else {
+            wrap_lines_measured(measurer, &o.description, inner_w - 52.0, FONT_SMALL, FontFamily::Ui, Weight::Regular).len()
+        };
+        let h = 10.0 + 20.0 + desc_lines as f32 * 17.0 + 10.0;
+        rows.push(Rect::new(rect.x + 14.0, y, inner_w, h));
+        y += h + 6.0;
+    }
+    ((y - rect.y + 6.0).max(48.0), rows)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_choice_card(
+    dl: &mut DisplayList,
+    painter: &mut CpuPainter,
+    theme: &Theme,
+    rect: Rect,
+    header: &str,
+    question: &str,
+    options: &[ChoiceCardOption],
+    motion: Option<&UiMotionState>,
+) {
+    let c = &theme.colors;
+    fill_rect_stroked(dl, rect, c.bg_yuzey, R_CARD, with_alpha(c.accent_nane, 0.55), 1.0);
+    let x = rect.x + 14.0;
+    let inner_w = (rect.w - 28.0).max(80.0);
+    let mut y = rect.y + 12.0;
+    if !header.is_empty() {
+        draw_text_centered(
+            dl, painter, header, x, y, 18.0, FONT_SMALL, FontFamily::Ui, Weight::Regular,
+            c.text_soluk, TextAlign::Left, Some(inner_w),
+        );
+        y += 18.0;
+    }
+    for line in wrap_lines_measured(painter, question, inner_w, FONT_BODY, FontFamily::Ui, Weight::Bold) {
+        draw_text_centered(
+            dl, painter, &line, x, y, 21.0, FONT_BODY, FontFamily::Ui, Weight::Bold,
+            c.text_govde, TextAlign::Left, None,
+        );
+        y += 21.0;
+    }
+    let (_, rows) = choice_card_layout(painter, rect, header, question, options);
+    for (idx, (o, row)) in options.iter().zip(rows.iter()).enumerate() {
+        let im = motion
+            .map(|m| m.interaction(&HitTarget::MinisturChoice(idx)))
+            .unwrap_or(InteractiveMotion::REST);
+        let vis = draw_interactive_surface(
+            dl, theme, *row, R_MED_BTN, c.bg_zemin, c.hover_yuzey, c.press_yuzey, c.accent_nane, im, 0.0, false,
+        );
+        // Number badge, then label and description.
+        let bx = vis.x + 12.0;
+        fill_circle(dl, bx + 10.0, vis.y + 20.0, 10.0, c.accent_nane_zemin);
+        draw_text_centered(
+            dl, painter, &(idx + 1).to_string(), bx + 10.0, vis.y + 10.0, 20.0, FONT_SMALL,
+            FontFamily::Ui, Weight::Bold, c.accent_nane_acik, TextAlign::Center, None,
+        );
+        let tx = bx + 28.0;
+        draw_text_centered(
+            dl, painter, &o.label, tx, vis.y + 10.0, 20.0, FONT_BODY, FontFamily::Ui, Weight::Regular,
+            c.text_govde, TextAlign::Left, Some((vis.w - 52.0).max(40.0)),
+        );
+        if !o.description.is_empty() {
+            let mut dy = vis.y + 30.0;
+            for line in wrap_lines_measured(painter, &o.description, row.w - 52.0, FONT_SMALL, FontFamily::Ui, Weight::Regular) {
+                draw_text_centered(
+                    dl, painter, &line, tx, dy, 17.0, FONT_SMALL, FontFamily::Ui, Weight::Regular,
+                    c.text_soluk, TextAlign::Left, None,
+                );
+                dy += 17.0;
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

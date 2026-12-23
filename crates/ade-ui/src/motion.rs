@@ -2089,6 +2089,9 @@ fn mark_target_region(target: &HitTarget, dmg: &mut MotionDamage) {
         | HitTarget::MinisturApproveAllow
         | HitTarget::MinisturApproveAlways
         | HitTarget::MinisturApproveDeny
+        | HitTarget::MinisturChoice(_)
+        | HitTarget::MinisturModel
+        | HitTarget::MinisturQuick(_)
         | HitTarget::MinisturMascot
         | HitTarget::MinisturAttachmentRemove(_)
         | HitTarget::TerminalScrollBottom
@@ -2107,6 +2110,7 @@ fn mark_target_region(target: &HitTarget, dmg: &mut MotionDamage) {
         | HitTarget::SettingsToggleFinishSound
         | HitTarget::SettingsRemoteToggle
         | HitTarget::SettingsRemoteAction
+        | HitTarget::RemoteGetApp
         | HitTarget::RemotePanel
         | HitTarget::RemoteClose
         | HitTarget::SettingsFontStep(_)
@@ -2596,6 +2600,7 @@ mod tests {
         ui.view_mode = ViewMode::Ministur;
         ui.content = MainContent::Ministur(MinisturData {
             zoom: 1.0,
+            model_label: None,
             session_meta: None,
             notices: Vec::new(),
             empty_state: Some(MinisturEmptyState {
@@ -2610,6 +2615,7 @@ mod tests {
             composer_cursor: None,
             composer_selection: None,
             attachments: Vec::new(),
+            quick_replies: Vec::new(),
             chips: Vec::new(),
             send_label: "Gönder".into(),
             scroll_offset: 0.0,

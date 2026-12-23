@@ -4,7 +4,7 @@
 //! `TerminalView` holds only per-session viewport/render state (`selection`, `hashes`, `scroll`, `cols`, `rows`).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -53,7 +53,8 @@ use crate::folder_path::{
 use crate::folder_picker::FolderPickOutcome;
 use crate::usage_bridge::{
     agy_popover_equal, concise_agy_error_label, persisted_quota_cache_to_usage, quota_states_equal,
-    usage_to_agy_popover, usage_to_claude_popover, usage_to_persisted_quota_cache,
+    usage_to_agy_popover, usage_to_claude_popover, usage_to_codex_popover,
+    usage_to_persisted_quota_cache,
     usage_to_ui_quota_full,
 };
 
@@ -562,12 +563,20 @@ impl ade_remote::Backend for RemoteBridge<'_> {
         self.model.remote_snapshot(session, max_bytes)
     }
 
+    fn load_older(&mut self, session: &str) {
+        self.model.remote_load_older(session);
+    }
+
     fn send_message(&mut self, session: &str, text: &str) -> Result<(), ade_remote::RemoteError> {
         self.model.remote_submit(session, text)
     }
 
     fn decide(&mut self, session: &str, decision: ade_remote::Decision) -> Result<(), ade_remote::RemoteError> {
         self.model.remote_decide(session, decision)
+    }
+
+    fn choose(&mut self, session: &str, number: u8, text: Option<&str>) -> Result<(), ade_remote::RemoteError> {
+        self.model.remote_choose(session, number, text)
     }
 }
 
@@ -709,6 +718,13 @@ const MCP_STARTING_GRACE_SECS: u64 = 20;
 const MCP_FAST_POLL_WINDOW_SECS: u64 = 60;
 /// Duration without fresh terminal output before a working/thinking indicator decays to Idle.
 pub const ACTIVITY_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
+/// A working session keeps showing as working for this long after the last live signal, so a
+/// single frame without the spinner (tip line, redraw gap, status hook blip) never makes the
+/// "thinking" row vanish and come back.
+/// One-click replies offered in the Ministür composer bar (same set on the phone).
+const QUICK_REPLIES: [&str; 4] = ["Devam et", "Evet", "Hayır", "Tamam"];
+
+const WORKING_HOLD: Duration = Duration::from_millis(2500);
 /// Tunable delay between writing bracketed-paste message text and sending the separate `\r`
 /// submit byte so Claude Code / Codex / agy TUIs never misclassify `\r` as a pasted newline.
 pub const MINISTUR_SUBMIT_CR_DELAY: Duration = Duration::from_millis(75);
@@ -724,6 +740,16 @@ enum PendingSubmit {
     WaitingForCr {
         send_cr_at: Instant,
     },
+    /// A free-text menu option was picked: type the answer once its input box has opened, then CR.
+    TypeAnswer {
+        text: String,
+        type_at: Instant,
+    },
+    /// Keys sent one by one with a short pause (an ink-style TUI reads one key per chunk).
+    Keys {
+        steps: VecDeque<Vec<u8>>,
+        next_at: Instant,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -731,6 +757,10 @@ struct SessionActivity {
     last_snapshot_hash: u64,
     last_output_at: Instant,
     is_working: bool,
+    /// Last time the session really showed a live working signal.
+    last_live_at: Option<Instant>,
+    /// Last spinner label read from Claude's screen (kept while the row is held).
+    last_working_label: Option<String>,
 }
 
 fn hash_str(text: &str) -> u64 {
@@ -755,6 +785,9 @@ pub struct AppModel {
     pub state_revision: u64,
     agy_popover_open: bool,
     claude_popover_open: bool,
+    codex_popover_open: bool,
+    /// Last model/effort label read from each session's screen (the header scrolls away).
+    session_model_labels: HashMap<SessionId, String>,
     usage_clock_override: Option<(i64, i64)>,
     pub motion: UiMotionController,
     pending_motion_damage: MotionDamage,
@@ -790,6 +823,8 @@ pub struct AppModel {
     mcp_hints_cache: HashMap<SessionId, Vec<McpRuntimeHint>>,
     /// Expanded tool row IDs in Ministür per session.
     ministur_expanded_tools: HashMap<SessionId, HashSet<usize>>,
+    /// The remote pop-up shows the phone app download QR code instead of the pairing steps.
+    remote_app_qr: bool,
     /// In-memory transcript readers per session (Ministür only; never persisted, logged or sent).
     transcript_slots: HashMap<SessionId, TranscriptSlot>,
     update_offer: Option<crate::updater::UpdateOffer>,
@@ -835,6 +870,9 @@ pub struct AppModel {
     tui_overlay: bool,
     /// Per-session staged Ministür / paste+CR submissions (bracketed paste -> delay -> separate `\r`).
     pending_submits: HashMap<SessionId, PendingSubmit>,
+    /// Sessions whose free-text menu option was picked from Ministür: the next composer message
+    /// is typed straight into that input box instead of waiting for an idle prompt.
+    answering_other: HashSet<SessionId>,
     /// Timestamp of the last bracketed paste per session (prevents immediate Code-view Enter merging).
     last_paste_at: HashMap<SessionId, Instant>,
     /// Configurable delay between paste payload and separate `\r` write.
@@ -899,6 +937,8 @@ impl AppModel {
             state_revision: 0,
             agy_popover_open: false,
             claude_popover_open: false,
+            codex_popover_open: false,
+            session_model_labels: HashMap::new(),
             usage_clock_override: None,
             motion,
             pending_motion_damage: MotionDamage::default(),
@@ -923,6 +963,7 @@ impl AppModel {
             mcp_restarted_at: HashMap::new(),
             mcp_hints_cache: HashMap::new(),
             ministur_expanded_tools: HashMap::new(),
+            remote_app_qr: false,
             transcript_slots: HashMap::new(),
             update_offer: None,
             update_phase: UpdatePhase::Idle,
@@ -953,6 +994,7 @@ impl AppModel {
             pending_remote: None,
             tui_overlay: false,
             pending_submits: HashMap::new(),
+            answering_other: HashSet::new(),
             last_paste_at: HashMap::new(),
             submit_cr_delay: MINISTUR_SUBMIT_CR_DELAY,
             #[cfg(test)]
@@ -1355,6 +1397,8 @@ impl AppModel {
                 last_snapshot_hash: hash,
                 last_output_at: now,
                 is_working: false,
+                last_live_at: None,
+                last_working_label: None,
             });
         if hash != entry.last_snapshot_hash {
             entry.last_snapshot_hash = hash;
@@ -1368,8 +1412,21 @@ impl AppModel {
         );
         let has_signal = parsed.has_live_working_signal
             || matches!(claude_status, Some(ClaudeRuntimeStatus::Busy));
-        let live_working =
+        let mut live_working =
             is_alive && !hook_blocks && !parsed.has_idle_prompt && output_fresh && has_signal;
+        if live_working {
+            entry.last_live_at = Some(now);
+        } else if is_alive
+            && !parsed.has_idle_prompt
+            && !matches!(claude_status, Some(ClaudeRuntimeStatus::Waiting))
+            && entry
+                .last_live_at
+                .is_some_and(|t| now.saturating_duration_since(t) < WORKING_HOLD)
+        {
+            live_working = true;
+        } else {
+            entry.last_working_label = None;
+        }
         entry.is_working = live_working;
         live_working
     }
@@ -1382,9 +1439,13 @@ impl AppModel {
             return None;
         }
         let entry = self.session_activity.get(&sid)?;
-        entry
-            .is_working
-            .then_some(entry.last_output_at + ACTIVITY_IDLE_TIMEOUT)
+        let idle_due = entry.last_output_at + ACTIVITY_IDLE_TIMEOUT;
+        // A held row (see `WORKING_HOLD`) must also be re-evaluated once its hold runs out.
+        let due = match entry.last_live_at {
+            Some(t) if t + WORKING_HOLD > idle_due => t + WORKING_HOLD,
+            _ => idle_due,
+        };
+        entry.is_working.then_some(due)
     }
 
     /// Expire stale working/thinking state once `ACTIVITY_IDLE_TIMEOUT` passes with no output.
@@ -2357,6 +2418,12 @@ impl AppModel {
     /// The sidebar `Features` list: remote management with its current state.
     /// Data of the remote-management pop-up for the current state.
     fn build_remote_panel(&self) -> ade_ui::RemotePanelData {
+        let mut data = self.build_remote_panel_inner();
+        data.app_qr = self.remote_app_qr;
+        data
+    }
+
+    fn build_remote_panel_inner(&self) -> ade_ui::RemotePanelData {
         match &self.remote {
             Some(hub) => hub.panel(crate::remote::now_ms()),
             None => ade_ui::RemotePanelData {
@@ -2364,6 +2431,7 @@ impl AppModel {
                 status: "Kapalı".into(),
                 link_note: String::new(),
                 action: String::new(),
+                app_qr: false,
             },
         }
     }
@@ -2572,6 +2640,8 @@ impl AppModel {
         for pending in self.pending_submits.values() {
             let due = match pending {
                 PendingSubmit::WaitingForCr { send_cr_at } => *send_cr_at,
+                PendingSubmit::TypeAnswer { type_at, .. } => *type_at,
+                PendingSubmit::Keys { next_at, .. } => *next_at,
                 PendingSubmit::WaitingForReady { queued_at, .. } => {
                     *queued_at + MINISTUR_READY_WAIT_TIMEOUT
                 }
@@ -2582,6 +2652,23 @@ impl AppModel {
     }
 
     /// The session's transcript slot, resolved and refreshed, once it has items.
+    /// Whether a conversation already loaded in memory mentions `query` (lowercase, 3+ characters).
+    /// Message search only looks at transcripts that are open anyway: no scanning of files, no index.
+    fn transcript_mentions(&self, sid: SessionId, query: &str) -> bool {
+        if query.chars().count() < 3 {
+            return false;
+        }
+        let Some(tail) = self.transcript_slots.get(&sid).and_then(|slot| slot.tail.as_ref()) else {
+            return false;
+        };
+        tail.items().iter().any(|item| match &item.kind {
+            ade_transcript::ItemKind::User(t) | ade_transcript::ItemKind::Assistant(t) => {
+                t.to_lowercase().contains(query)
+            }
+            _ => false,
+        })
+    }
+
     fn transcript_slot(&mut self, sid: SessionId, root_pid: Option<u32>) -> Option<&mut TranscriptSlot> {
         if std::env::var_os("MINY_NO_TRANSCRIPT").is_some() {
             return None;
@@ -2670,14 +2757,38 @@ impl AppModel {
         };
         // Keep the whole encrypted answer well under the phone link's message limit.
         let budget = max_bytes.min(96 * 1024);
+        let screen = crate::ministur_parse::read_terminal_grid_text(self.manager.session(sid)?);
+        let prompt = crate::prompt_screen::parse_choice_prompt(&screen);
+        // Claude's own spinner line ("Bamboozling… · 12 sn · ↓ 3 token") while a turn runs.
+        let working = (agent == ProcessAgent::Claude)
+            .then(|| crate::claude_screen::analyze(&screen).working.map(|w| w.label()))
+            .flatten();
+        let mood = if waiting || prompt.is_some() {
+            "waiting"
+        } else if working.is_some() {
+            "working"
+        } else {
+            "idle"
+        };
+        if let Some(label) = crate::model_info::model_effort_label(agent, &screen) {
+            self.session_model_labels.insert(sid, label);
+        }
+        let model = self.session_model_labels.get(&sid).cloned();
         if agent == ProcessAgent::Claude
             && let Some(slot) = self.transcript_slot(sid, root_pid)
             && let Some(tail) = slot.tail.as_ref()
         {
-            return Some(crate::remote_view::from_transcript(ui_id, tail.items(), waiting, budget));
+            let view = crate::remote_view::from_transcript(ui_id, tail.items(), waiting, budget);
+            let todos = crate::remote_view::latest_todos(tail.items());
+            let older = tail.can_extend_history();
+            let view = crate::remote_view::with_live(view, working, mood, &todos, older);
+            let view = crate::remote_view::with_model(view, model);
+            return Some(crate::remote_view::with_prompt(view, prompt.as_ref()));
         }
-        let text = crate::ministur_parse::read_terminal_grid_text(self.manager.session(sid)?);
-        Some(crate::remote_view::from_terminal(ui_id, &text, waiting, budget))
+        let view = crate::remote_view::from_terminal(ui_id, &screen, waiting, budget);
+        let view = crate::remote_view::with_live(view, working, mood, &[], false);
+        let view = crate::remote_view::with_model(view, model);
+        Some(crate::remote_view::with_prompt(view, prompt.as_ref()))
     }
 
     /// Deliver a phone's message through the same safe path as Ministür (bracketed paste, then a
@@ -2725,21 +2836,118 @@ impl AppModel {
     }
 
     /// Answer the permission card a session is waiting on (same keys as the Ministür buttons).
+    /// Load one more step of conversation history for a phone's "older messages" request.
+    fn remote_load_older(&mut self, ui_id: &str) {
+        let Some(sid) = SessionId::parse_ui_id(ui_id) else {
+            return;
+        };
+        let Some(root_pid) = self.manager.session(sid).map(|s| s.root_pid()) else {
+            return;
+        };
+        if let Some(slot) = self.transcript_slot(sid, root_pid)
+            && let Some(tail) = slot.tail.as_mut()
+        {
+            tail.extend_history();
+        }
+    }
+
+    /// Pick option `number` of the numbered menu on the session's screen. The digit alone selects it
+    /// (verified against a real Claude Code question menu); a free-text option then gets `text`
+    /// typed into its input box. Refuses when no menu is showing, so a stale tap does nothing.
+    fn remote_choose(&mut self, ui_id: &str, number: u8, text: Option<&str>) -> Result<(), ade_remote::RemoteError> {
+        use ade_remote::{ErrorCode, RemoteError};
+        let fail = |m: &'static str| RemoteError::new(ErrorCode::BadRequest, m);
+        let sid = SessionId::parse_ui_id(ui_id).ok_or_else(|| RemoteError::new(ErrorCode::NotFound, "no such session"))?;
+        let now = self.activity_now();
+        if self.pending_submits.contains_key(&sid) {
+            return Err(fail("previous message is still being delivered"));
+        }
+        let session = self
+            .manager
+            .session(sid)
+            .filter(|s| s.info.tab_open && s.info.state == SessionState::Running)
+            .ok_or_else(|| fail("session is not running"))?;
+        let screen = crate::ministur_parse::read_terminal_grid_text(session);
+        let prompt = crate::prompt_screen::parse_choice_prompt(&screen).ok_or_else(|| fail("no question is waiting"))?;
+        let option = prompt
+            .options
+            .iter()
+            .find(|o| o.number == number)
+            .ok_or_else(|| fail("no such option"))?;
+        if text.is_some() && !option.other {
+            return Err(fail("this option takes no text"));
+        }
+        if session.terminal().is_none() {
+            return Err(fail("session is not running"));
+        }
+        if !self.press_menu_option(sid, &prompt, number) {
+            return Err(fail("no such option"));
+        }
+        if let Some(text) = text {
+            self.pending_submits.insert(
+                sid,
+                PendingSubmit::TypeAnswer { text: text.to_owned(), type_at: now + Duration::from_millis(350) },
+            );
+        }
+        Ok(())
+    }
+
+    /// Select option `number` of `prompt` in session `sid`. Most menus take the digit alone; a menu
+    /// that saves the pick as a default (Claude's `/model`) is walked with the arrow keys and
+    /// confirmed with `s` so only this session changes. Returns `false` if nothing could be sent.
+    fn press_menu_option(&mut self, sid: SessionId, prompt: &crate::prompt_screen::ChoicePrompt, number: u8) -> bool {
+        let Some(idx) = prompt.options.iter().position(|o| o.number == number) else {
+            return false;
+        };
+        let Some(term) = self.manager.session(sid).and_then(|s| s.terminal()) else {
+            return false;
+        };
+        if let (true, Some(selected)) = (prompt.session_only, prompt.selected) {
+            let mut steps: VecDeque<Vec<u8>> = VecDeque::new();
+            let key: &[u8] = if idx >= selected { b"\x1b[B" } else { b"\x1b[A" };
+            for _ in 0..idx.abs_diff(selected) {
+                steps.push_back(key.to_vec());
+            }
+            steps.push_back(b"s".to_vec());
+            let next_at = self.activity_now();
+            self.pending_submits.insert(sid, PendingSubmit::Keys { steps, next_at });
+            return true;
+        }
+        term.write(vec![b'0' + number]);
+        true
+    }
+
     fn remote_decide(&mut self, ui_id: &str, decision: ade_remote::Decision) -> Result<(), ade_remote::RemoteError> {
         use ade_remote::{Decision, ErrorCode, RemoteError};
         let sid = SessionId::parse_ui_id(ui_id)
             .ok_or_else(|| RemoteError::new(ErrorCode::NotFound, "no such session"))?;
+        let session = self
+            .manager
+            .session(sid)
+            .filter(|s| s.info.tab_open && s.info.state == SessionState::Running)
+            .ok_or_else(|| RemoteError::new(ErrorCode::BadRequest, "session is not running"))?;
+        let terminal = session.terminal().ok_or_else(|| RemoteError::new(ErrorCode::BadRequest, "session is not running"))?;
+        // A numbered menu on screen is answered with its real digits (the options differ between
+        // prompts); only without one fall back to the classic y/a/n keys.
+        let screen = crate::ministur_parse::read_terminal_grid_text(session);
+        if let Some(prompt) = crate::prompt_screen::parse_choice_prompt(&screen) {
+            let pick = match decision {
+                Decision::Allow => prompt.options.first(),
+                Decision::AllowAlways => prompt.options.iter().find(|o| {
+                    let l = o.label.to_ascii_lowercase();
+                    l.contains("don't ask again") || l.contains("always") || l.contains("allow all")
+                }),
+                Decision::Deny => prompt.options.iter().rev().find(|o| !o.other).or(prompt.options.last()),
+            };
+            let option = pick.ok_or_else(|| RemoteError::new(ErrorCode::BadRequest, "no such choice on screen"))?;
+            terminal.write(vec![b'0' + option.number]);
+            return Ok(());
+        }
         let keys: &[u8] = match decision {
             Decision::Allow => b"y\r",
             Decision::AllowAlways => b"a\r",
             Decision::Deny => b"n\r",
         };
-        let terminal = self
-            .manager
-            .session(sid)
-            .filter(|s| s.info.tab_open && s.info.state == SessionState::Running)
-            .and_then(|s| s.terminal())
-            .ok_or_else(|| RemoteError::new(ErrorCode::BadRequest, "session is not running"))?;
         terminal.write(keys.to_vec());
         Ok(())
     }
@@ -2822,11 +3030,11 @@ impl AppModel {
         let bracketed_mode = session
             .terminal()
             .is_some_and(|t| t.term.lock().mode().contains(TermMode::BRACKETED_PASTE));
-        let readiness = crate::ministur_parse::detect_tui_readiness(
-            agent,
-            &raw_text,
-            bracketed_mode,
-        );
+        let readiness = if self.answering_other.remove(&id) {
+            crate::ministur_parse::TuiReadiness::Ready
+        } else {
+            crate::ministur_parse::detect_tui_readiness(agent, &raw_text, bracketed_mode)
+        };
 
         let typed = std::mem::take(&mut self.ministur_input);
         self.ministur_cursor = 0;
@@ -2914,6 +3122,41 @@ impl AppModel {
                             && let Some(term) = session.terminal()
                         {
                             term.write(vec![b'\r']);
+                            changed = true;
+                        }
+                    }
+                }
+                PendingSubmit::Keys { mut steps, next_at } => {
+                    if now >= next_at {
+                        if let Some(step) = steps.pop_front()
+                            && let Some(session) = self.manager.session(id)
+                            && session.info.tab_open
+                            && let Some(term) = session.terminal()
+                        {
+                            term.write(step);
+                            changed = true;
+                        } else {
+                            steps.clear();
+                        }
+                        if steps.is_empty() {
+                            self.pending_submits.remove(&id);
+                        } else {
+                            self.pending_submits
+                                .insert(id, PendingSubmit::Keys { steps, next_at: now + Duration::from_millis(70) });
+                        }
+                    }
+                }
+                PendingSubmit::TypeAnswer { text, type_at } => {
+                    if now >= type_at {
+                        self.pending_submits.remove(&id);
+                        if let Some(session) = self.manager.session(id)
+                            && session.info.tab_open
+                            && Self::write_bracketed_payload(session, &text)
+                        {
+                            self.pending_submits.insert(
+                                id,
+                                PendingSubmit::WaitingForCr { send_cr_at: now + self.submit_cr_delay },
+                            );
                             changed = true;
                         }
                     }
@@ -3168,7 +3411,8 @@ impl AppModel {
             let folder_str = s.info.cwd.to_string_lossy().into_owned();
             let matches_query = query.is_empty()
                 || s.info.title.to_lowercase().contains(&query)
-                || folder_str.to_lowercase().contains(&query);
+                || folder_str.to_lowercase().contains(&query)
+                || self.transcript_mentions(s.info.id, &query);
             if !matches_query {
                 continue;
             }
@@ -3389,6 +3633,7 @@ impl AppModel {
         self.refresh_open_settings_panel();
 
         let before_claude_popover = self.ui.claude_popover.clone();
+        let before_codex_popover = self.ui.codex_popover.clone();
         let next_popover = if self.agy_popover_open {
             usage_to_agy_popover(self.usage.agy.as_ref(), now_epoch)
         } else {
@@ -3409,12 +3654,21 @@ impl AppModel {
         if next_claude_popover.is_none() {
             self.claude_popover_open = false;
         }
+        let next_codex_popover = if self.codex_popover_open {
+            usage_to_codex_popover(self.usage.codex.as_ref(), now_epoch)
+        } else {
+            None
+        };
+        if next_codex_popover.is_none() {
+            self.codex_popover_open = false;
+        }
         self.ui.quota = usage_to_ui_quota_full(
             &self.usage,
             now_epoch,
             tz_offset_secs,
             self.agy_popover_open,
             self.claude_popover_open,
+            self.codex_popover_open,
             self.claude_from_cache,
             self.agy_from_cache,
             self.claude_error_hint,
@@ -3422,6 +3676,7 @@ impl AppModel {
         );
         self.ui.agy_popover = next_popover;
         self.ui.claude_popover = next_claude_popover;
+        self.ui.codex_popover = next_codex_popover;
 
         if self.settings.view_mode != PersistedViewMode::Ministur && !self.transcript_slots.is_empty() {
             self.transcript_slots.clear();
@@ -3530,14 +3785,29 @@ impl AppModel {
                     if agent_kind == ProcessAgent::Claude {
                         let screen = crate::claude_screen::analyze(&snap.raw_text);
                         if live_working {
-                            if let Some(w) = &screen.working {
+                            // Claude's own verb ("Bamboozling… · 12 sn · ↓ 3 token"); when a frame
+                            // has no spinner line, keep the last one instead of a generic label.
+                            let label = match &screen.working {
+                                Some(w) => {
+                                    let l = w.label();
+                                    if let Some(entry) = self.session_activity.get_mut(&sid) {
+                                        entry.last_working_label = Some(l.clone());
+                                    }
+                                    Some(l)
+                                }
+                                None => self
+                                    .session_activity
+                                    .get(&sid)
+                                    .and_then(|e| e.last_working_label.clone()),
+                            };
+                            if let Some(label) = label {
                                 while matches!(
                                     parsed.data.blocks.last(),
                                     Some(MinisturBlock::Thinking(_))
                                 ) {
                                     parsed.data.blocks.pop();
                                 }
-                                parsed.data.blocks.push(MinisturBlock::Thinking(w.label()));
+                                parsed.data.blocks.push(MinisturBlock::Thinking(label));
                             }
                         } else if let Some(done) = &screen.finished
                             && !parsed.data.blocks.is_empty()
@@ -3554,6 +3824,27 @@ impl AppModel {
                     let has_real_messages = parsed.has_real_messages;
                     let parsed_model = parsed.parsed_model.clone();
                     let mut data = parsed.data;
+                    // A numbered menu on screen (question, plan, permission) becomes a card with one
+                    // button per option; it replaces the generic approval card and the working row.
+                    if let Some(prompt) = crate::prompt_screen::parse_choice_prompt(&snap.raw_text) {
+                        data.blocks.retain(|b| {
+                            !matches!(b, MinisturBlock::ApprovalCard { .. } | MinisturBlock::Thinking(_))
+                        });
+                        data.blocks.push(MinisturBlock::ChoiceCard {
+                            header: prompt.header.clone().unwrap_or_default(),
+                            question: prompt.question.clone(),
+                            options: prompt
+                                .options
+                                .iter()
+                                .map(|o| ade_ui::sample::ChoiceCardOption {
+                                    label: o.label.clone(),
+                                    description: o.description.clone(),
+                                    other: o.other,
+                                })
+                                .collect(),
+                        });
+                        data.mascot_mood = MascotMood::WaitingApproval;
+                    }
                     if !has_real_messages && data.blocks.is_empty() {
                         data.empty_state = Some(ade_ui::sample::MinisturEmptyState {
                             agent: to_ui_agent(agent_kind),
@@ -3568,6 +3859,23 @@ impl AppModel {
                         data.composer_selection = self.ministur_selection_range();
                     }
                     data.zoom = self.settings.terminal_font_scale();
+                    if let Some(label) = crate::model_info::model_effort_label(agent_kind, &snap.raw_text) {
+                        self.session_model_labels.insert(sid, label);
+                    }
+                    data.model_label = self.session_model_labels.get(&sid).cloned();
+                    // One-click answers while the agent waits for the user: only on an idle turn
+                    // with an empty composer, never next to a menu, approval or running work.
+                    let busy = data.blocks.iter().any(|b| {
+                        matches!(
+                            b,
+                            MinisturBlock::ChoiceCard { .. }
+                                | MinisturBlock::ApprovalCard { .. }
+                                | MinisturBlock::Thinking(_)
+                        )
+                    });
+                    if has_real_messages && !busy && self.ministur_input.is_empty() {
+                        data.quick_replies = QUICK_REPLIES.iter().map(|s| (*s).to_owned()).collect();
+                    }
                     data.attachments = self.ministur_attachments.clone();
                     if matches!(
                         self.pending_submits.get(&sid),
@@ -3690,6 +3998,10 @@ impl AppModel {
             || !agy_popover_equal(
                 before_claude_popover.as_deref(),
                 self.ui.claude_popover.as_deref(),
+            )
+            || !agy_popover_equal(
+                before_codex_popover.as_deref(),
+                self.ui.codex_popover.as_deref(),
             )
     }
 
@@ -4136,9 +4448,10 @@ impl AppModel {
                 self.mouse_cell = cell;
                 self.ui.search_focused = false;
                 self.ui.context_menu = None;
-                if self.agy_popover_open || self.claude_popover_open {
+                if self.agy_popover_open || self.claude_popover_open || self.codex_popover_open {
                     self.agy_popover_open = false;
                     self.claude_popover_open = false;
+                    self.codex_popover_open = false;
                     self.sync_ui();
                 }
                 if let Some(id) = self.active_session
@@ -5208,12 +5521,14 @@ impl AppModel {
                 self.ui.mcp_panel = None;
                 self.mcp_panel_session = None;
                 self.ui.settings_panel = None;
+                self.remote_app_qr = false;
                 self.ui.remote_panel = None;
                 self.pending_termination = None;
                 self.pending_mcp_apply = None;
-                if self.agy_popover_open || self.claude_popover_open {
+                if self.agy_popover_open || self.claude_popover_open || self.codex_popover_open {
                     self.agy_popover_open = false;
                     self.claude_popover_open = false;
+                    self.codex_popover_open = false;
                     self.sync_ui();
                 }
                 Effects::damage(DamageKind::Chrome)
@@ -5435,15 +5750,27 @@ impl AppModel {
                     )
                     .is_some();
                     self.agy_popover_open = false;
+                    self.codex_popover_open = false;
                     if self.claude_popover_open {
                         self.claude_popover_open = false;
                     } else if has_claude {
                         self.claude_popover_open = true;
                     }
+                } else if idx == 1 {
+                    let has_codex =
+                        usage_to_codex_popover(self.usage.codex.as_ref(), now_epoch).is_some();
+                    self.agy_popover_open = false;
+                    self.claude_popover_open = false;
+                    if self.codex_popover_open {
+                        self.codex_popover_open = false;
+                    } else if has_codex {
+                        self.codex_popover_open = true;
+                    }
                 } else {
                     let has_popover =
                         usage_to_agy_popover(self.usage.agy.as_ref(), now_epoch).is_some();
                     self.claude_popover_open = false;
+                    self.codex_popover_open = false;
                     if self.agy_popover_open {
                         self.agy_popover_open = false;
                     } else if has_popover {
@@ -5465,6 +5792,7 @@ impl AppModel {
                     let has_popover =
                         usage_to_agy_popover(self.usage.agy.as_ref(), now_epoch).is_some();
                     self.claude_popover_open = false;
+                    self.codex_popover_open = false;
                     if self.agy_popover_open {
                         self.agy_popover_open = false;
                     } else if has_popover {
@@ -5498,7 +5826,18 @@ impl AppModel {
                         ..Effects::default()
                     };
                 }
-                // Codex (1): local-only disk rescan (zero network, no subprocess)
+                // Codex (1): toggle the window popover and rescan the local session files
+                // (zero network, no subprocess).
+                let (now_epoch, _) = self.usage_clock();
+                let has_codex =
+                    usage_to_codex_popover(self.usage.codex.as_ref(), now_epoch).is_some();
+                self.agy_popover_open = false;
+                self.claude_popover_open = false;
+                if self.codex_popover_open {
+                    self.codex_popover_open = false;
+                } else if has_codex {
+                    self.codex_popover_open = true;
+                }
                 if !self.sync_ui() {
                     damage = DamageKind::None;
                 }
@@ -5693,7 +6032,13 @@ impl AppModel {
                 self.ui.remote_panel = Some(self.build_remote_panel());
                 Effects::damage(DamageKind::Chrome)
             }
+            HitTarget::RemoteGetApp => {
+                self.remote_app_qr = !self.remote_app_qr;
+                self.ui.remote_panel = Some(self.build_remote_panel());
+                Effects::damage(DamageKind::Chrome)
+            }
             HitTarget::RemoteClose => {
+                self.remote_app_qr = false;
                 self.ui.remote_panel = None;
                 Effects::damage(DamageKind::Chrome)
             }
@@ -5981,6 +6326,62 @@ impl AppModel {
                 } else {
                     Effects::damage(DamageKind::None)
                 }
+            }
+            HitTarget::MinisturQuick(idx) => {
+                if let (Some(sid), Some(text)) = (self.active_session, QUICK_REPLIES.get(idx))
+                    && self.remote_submit(&sid.as_ui_id(), text).is_err()
+                {
+                    self.ui.toast = Some(Toast {
+                        title: "Mesaj gönderilemedi".into(),
+                        body: Some("Oturum şu an hazır değil; biraz sonra tekrar dene.".into()),
+                        tone: ToastTone::Warning,
+                    });
+                }
+                Effects::damage(DamageKind::Chrome)
+            }
+            HitTarget::MinisturModel => {
+                // The agent's own picker is the source of truth for models and effort levels: ask
+                // for it (like typing `/model`) without touching the draft in the composer. The
+                // numbered menu then shows up as a choice card.
+                if let Some(sid) = self.active_session
+                    && let Err(e) = self.remote_submit(&sid.as_ui_id(), "/model")
+                {
+                    self.ui.toast = Some(Toast {
+                        title: "Model menüsü açılamadı".into(),
+                        body: Some("Oturum şu an hazır değil; biraz sonra tekrar dene.".into()),
+                        tone: ToastTone::Warning,
+                    });
+                    let _ = e;
+                }
+                Effects::damage(DamageKind::Chrome)
+            }
+            HitTarget::MinisturChoice(idx) => {
+                let number = u8::try_from(idx + 1).unwrap_or(0);
+                let Some(sid) = self.active_session else {
+                    return Effects::damage(DamageKind::None);
+                };
+                let Some(session) = self.manager.session(sid) else {
+                    return Effects::damage(DamageKind::None);
+                };
+                let screen = crate::ministur_parse::read_terminal_grid_text(session);
+                // Only press a digit that really is on the menu right now (a stale click is a no-op).
+                let prompt = crate::prompt_screen::parse_choice_prompt(&screen);
+                let option = prompt.as_ref().and_then(|p| p.options.iter().find(|o| o.number == number).cloned());
+                if let (Some(option), Some(prompt)) = (option, prompt)
+                    && !self.pending_submits.contains_key(&sid)
+                    && self.press_menu_option(sid, &prompt, number)
+                {
+                    if option.other {
+                        self.answering_other.insert(sid);
+                        self.ui.toast = Some(Toast {
+                            title: "Yanıtını yaz".into(),
+                            body: Some("Aşağıdaki kutuya yaz ve Enter'a bas.".into()),
+                            tone: ToastTone::Info,
+                        });
+                    }
+                    self.sync_ui();
+                }
+                Effects::damage(DamageKind::Chrome)
             }
             HitTarget::MinisturApproveAllow => {
                 self.write_active_input(b"y\r");
@@ -6288,9 +6689,12 @@ impl AppModel {
             return Effects::damage(DamageKind::Chrome);
         }
 
-        if (self.agy_popover_open || self.claude_popover_open) && key == AppKey::Escape {
+        if (self.agy_popover_open || self.claude_popover_open || self.codex_popover_open)
+            && key == AppKey::Escape
+        {
             self.agy_popover_open = false;
             self.claude_popover_open = false;
+            self.codex_popover_open = false;
             self.sync_ui();
             return Effects::damage(DamageKind::Chrome);
         }
@@ -10908,6 +11312,44 @@ while ($sw.ElapsedMilliseconds -lt 12000 -and $chunks -lt 4) {{\n\
         });
         assert_eq!(eff_esc.damage, DamageKind::Chrome);
         assert!(model.ui.claude_popover.is_none());
+    }
+
+    #[test]
+    fn clicking_codex_opens_its_window_popover_and_the_other_slots_close_it() {
+        let mut model = AppModel::new(Arc::new(|| {}));
+        let now = 1_800_000_000i64;
+        model.usage_clock_override = Some((now, 0));
+        let snap = UsageSnapshot {
+            codex: Some(ade_usage::CodexSnapshot {
+                primary_quota: Some(ade_usage::QuotaWindow::from_used_pct(38.0, Some(now + 7_000), Some(300))),
+                secondary_quota: Some(ade_usage::QuotaWindow::from_used_pct(20.0, Some(now + 200_000), Some(10_080))),
+                updated_at_epoch: Some(now - 5),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        model.reduce(AppEvent::UsageUpdated(Box::new(snap)));
+        assert!(model.ui.codex_popover.is_none());
+
+        // The Codex slot itself reacts (it used to do nothing visible).
+        let open = model.reduce(AppEvent::Hit {
+            target: HitTarget::QuotaProvider(1),
+            pointer_logical: (640.0, 860.0),
+        });
+        assert_eq!(open.damage, DamageKind::Chrome);
+        let groups = model.ui.codex_popover.as_ref().expect("codex popover opens");
+        assert_eq!(groups[0].name, "Codex");
+        assert_eq!(groups[0].bars.len(), 2);
+        assert_eq!(groups[0].bars[0].label, "5 saatlik");
+        assert_eq!(groups[0].bars[1].label, "Haftalık");
+
+        // A second click closes it; Escape closes it too.
+        model.reduce(AppEvent::Hit { target: HitTarget::QuotaChip(1), pointer_logical: (640.0, 860.0) });
+        assert!(model.ui.codex_popover.is_none());
+        model.reduce(AppEvent::Hit { target: HitTarget::QuotaProvider(1), pointer_logical: (640.0, 860.0) });
+        assert!(model.ui.codex_popover.is_some());
+        model.reduce(AppEvent::KeyPress { key: AppKey::Escape, text: None, mods: KeyMods::default() });
+        assert!(model.ui.codex_popover.is_none());
     }
 
     #[test]

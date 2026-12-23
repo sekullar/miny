@@ -153,6 +153,7 @@ fn synthetic_before_ministur_state() -> UiState {
     });
     state.content = MainContent::Ministur(MinisturData {
         zoom: 1.0,
+        model_label: None,
         session_meta: None,
         notices: Vec::new(),
         empty_state: None,
@@ -174,6 +175,7 @@ fn synthetic_before_ministur_state() -> UiState {
         composer_cursor: None,
         composer_selection: None,
         attachments: Vec::new(),
+        quick_replies: Vec::new(),
         chips: Vec::new(),
         send_label: "Gönder".into(),
         scroll_offset: 0.0,
@@ -193,6 +195,7 @@ fn synthetic_after_ministur_state(theme: ColorTheme) -> UiState {
     });
     state.content = MainContent::Ministur(MinisturData {
         zoom: 1.0,
+        model_label: None,
         session_meta: Some(
             "Claude Code v2.1.318 · Opus 4.6 · Claude Max · C:\\projeler\\synthetic-app".into(),
         ),
@@ -270,6 +273,7 @@ fn synthetic_after_ministur_state(theme: ColorTheme) -> UiState {
         composer_cursor: None,
         composer_selection: None,
         attachments: Vec::new(),
+        quick_replies: Vec::new(),
         chips: Vec::new(),
         send_label: "Gönder".into(),
         scroll_offset: 0.0,
@@ -316,6 +320,7 @@ fn main() {
     codex_state.view_mode = ViewMode::Ministur;
     codex_state.content = MainContent::Ministur(MinisturData {
         zoom: 1.0,
+        model_label: None,
         session_meta: Some("OpenAI Codex v0.18.0 · C:\\projeler\\synthetic-app".into()),
         notices: vec!["92% context left".into()],
         empty_state: None,
@@ -340,6 +345,7 @@ fn main() {
         composer_cursor: None,
         composer_selection: None,
         attachments: Vec::new(),
+        quick_replies: Vec::new(),
         chips: Vec::new(),
         send_label: "Gönder".into(),
         scroll_offset: 0.0,
@@ -361,6 +367,7 @@ fn main() {
     agy_state.view_mode = ViewMode::Ministur;
     agy_state.content = MainContent::Ministur(MinisturData {
         zoom: 1.0,
+        model_label: None,
         session_meta: Some("agy v1.2 · Gemini · C:\\projeler\\synthetic-app".into()),
         notices: Vec::new(),
         empty_state: None,
@@ -380,6 +387,7 @@ fn main() {
         composer_cursor: None,
         composer_selection: None,
         attachments: Vec::new(),
+        quick_replies: Vec::new(),
         chips: Vec::new(),
         send_label: "Gönder".into(),
         scroll_offset: 0.0,

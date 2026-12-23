@@ -584,6 +584,8 @@ pub struct RemotePanelData {
     pub link_note: String,
     /// Label of the main button; empty hides it.
     pub action: String,
+    /// Shows the QR code of the phone app download instead of the pairing steps.
+    pub app_qr: bool,
 }
 
 /// One entry of the sidebar `Features` list (a feature the user can switch on, with its state).
@@ -634,6 +636,8 @@ pub struct UiState {
     pub agy_popover: Option<Vec<AgyPopoverGroup>>,
     /// Optional floating Claude dual-window (5h + weekly) detail popover opened from Claude's chip.
     pub claude_popover: Option<Vec<AgyPopoverGroup>>,
+    /// Floating Codex quota popover (5-hour + weekly windows), anchored to the Codex chip.
+    pub codex_popover: Option<Vec<AgyPopoverGroup>>,
     /// Optional warning/status banner above the terminal (RAM warning in Phase 4c).
     pub banner: Option<Banner>,
     /// Optional bottom-right toast notification.
@@ -699,6 +703,7 @@ impl Default for UiState {
             quota: QuotaProviderState::all_unknown(),
             agy_popover: None,
             claude_popover: None,
+            codex_popover: None,
             banner: None,
             toast: None,
             picker: Picker::default(),
@@ -868,6 +873,7 @@ impl UiState {
                 .collect(),
             agy_popover: None,
             claude_popover: None,
+            codex_popover: None,
             banner: legacy.ram_banner.map(Banner::from),
             toast: None,
             picker: Picker::default(),

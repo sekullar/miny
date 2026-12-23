@@ -1154,6 +1154,7 @@ mod claude {
         ParsedMinistur {
             data: MinisturData {
                 zoom: 1.0,
+                model_label: None,
                 session_meta,
                 notices,
                 empty_state: None,
@@ -1163,6 +1164,7 @@ mod claude {
                 composer_cursor: None,
                 composer_selection: None,
                 attachments: Vec::new(),
+                quick_replies: Vec::new(),
                 chips: Vec::new(),
                 send_label: "Gönder".into(),
                 scroll_offset: 0.0,
@@ -1390,6 +1392,7 @@ mod codex {
         ParsedMinistur {
             data: MinisturData {
                 zoom: 1.0,
+                model_label: None,
                 session_meta: (!meta_parts.is_empty()).then(|| meta_parts.join(" · ")),
                 notices,
                 empty_state: None,
@@ -1399,6 +1402,7 @@ mod codex {
                 composer_cursor: None,
                 composer_selection: None,
                 attachments: Vec::new(),
+                quick_replies: Vec::new(),
                 chips: Vec::new(),
                 send_label: "Gönder".into(),
                 scroll_offset: 0.0,
@@ -1589,6 +1593,7 @@ mod agy {
         ParsedMinistur {
             data: MinisturData {
                 zoom: 1.0,
+                model_label: None,
                 session_meta: (!meta_parts.is_empty()).then(|| meta_parts.join(" · ")),
                 notices,
                 empty_state: None,
@@ -1598,6 +1603,7 @@ mod agy {
                 composer_cursor: None,
                 composer_selection: None,
                 attachments: Vec::new(),
+                quick_replies: Vec::new(),
                 chips: Vec::new(),
                 send_label: "Gönder".into(),
                 scroll_offset: 0.0,

@@ -6,6 +6,7 @@ use super::types::{
 pub fn ministur_main() -> MinisturData {
     MinisturData {
         zoom: 1.0,
+        model_label: None,
         session_meta: Some("Claude Code · Opus · sentinel-hub".into()),
         notices: Vec::new(),
         empty_state: None,
@@ -90,6 +91,7 @@ pub fn ministur_main() -> MinisturData {
         composer_cursor: None,
         composer_selection: None,
         attachments: Vec::new(),
+        quick_replies: Vec::new(),
         chips: vec![
             ("@ Dosya".into(), false),
             ("/ Komut".into(), false),
@@ -106,6 +108,7 @@ pub fn ministur_main() -> MinisturData {
 pub fn ministur_delegation_showcase() -> MinisturData {
     MinisturData {
         zoom: 1.0,
+        model_label: None,
         session_meta: Some("Claude Code · Opus · sentinel-hub".into()),
         notices: Vec::new(),
         empty_state: None,
@@ -151,6 +154,7 @@ pub fn ministur_delegation_showcase() -> MinisturData {
         composer_cursor: None,
         composer_selection: None,
         attachments: Vec::new(),
+        quick_replies: Vec::new(),
         chips: vec![
             ("@ Dosya".into(), false),
             ("/ Komut".into(), false),

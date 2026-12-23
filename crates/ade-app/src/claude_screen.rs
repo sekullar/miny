@@ -106,6 +106,11 @@ pub fn analyze(raw: &str) -> ClaudeScreen {
         if is_prompt_chrome(line) {
             continue;
         }
+        // Claude prints tips and the todo checklist *under* the spinner line; they come and go,
+        // so look through them instead of losing the spinner every time one shows up.
+        if is_spinner_companion(line) {
+            continue;
+        }
         if let Some(w) = parse_working_line(line) {
             screen.working = Some(w);
         } else if let Some(done) = parse_finished_line(line) {
@@ -136,6 +141,24 @@ fn is_prompt_chrome(line: &str) -> bool {
         || low.contains("ctrl+t")
 }
 
+/// Lines Claude draws below the spinner: `⎿  Tip: …` and the todo checklist.
+fn is_spinner_companion(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with('⎿')
+        || t.starts_with("L ") && t.to_ascii_lowercase().contains("tip")
+        || t.starts_with(['☐', '☒', '☑', '✔', '◼', '◻'])
+}
+
+/// `…` or three dots.
+fn find_ellipsis(rest: &str) -> Option<(usize, usize)> {
+    match (rest.find('…'), rest.find("...")) {
+        (Some(a), Some(b)) if b < a => Some((b, 3)),
+        (Some(a), _) => Some((a, '…'.len_utf8())),
+        (None, Some(b)) => Some((b, 3)),
+        (None, None) => None,
+    }
+}
+
 fn parse_working_line(line: &str) -> Option<WorkingLine> {
     let t = line.trim();
     let first = t.chars().next()?;
@@ -146,7 +169,7 @@ fn parse_working_line(line: &str) -> Option<WorkingLine> {
     if rest.len() == t.len() - first.len_utf8() {
         return None; // the spinner glyph must be followed by a space
     }
-    let ell = rest.find('…')?;
+    let (ell, ell_len) = find_ellipsis(rest)?;
     let verb = rest[..ell].trim();
     let mut words = verb.split_whitespace();
     let first_word = words.next()?;
@@ -160,8 +183,10 @@ fn parse_working_line(line: &str) -> Option<WorkingLine> {
         verb: verb.to_owned(),
         ..WorkingLine::default()
     };
-    let after = rest[ell + '…'.len_utf8()..].trim();
-    if let Some(inner) = after.strip_prefix('(').and_then(|a| a.strip_suffix(')')) {
+    let after = rest[ell + ell_len..].trim();
+    // Hints may trail the parenthesis (`(12s · ↓ 3 tokens) ctrl+b to run in background`).
+    let paren = after.strip_prefix('(').and_then(|a| a.rfind(')').map(|end| &a[..end]));
+    if let Some(inner) = paren {
         for seg in inner.split(" · ").map(str::trim).filter(|s| !s.is_empty()) {
             let low = seg.to_ascii_lowercase();
             if is_duration(seg) {
@@ -265,6 +290,20 @@ mod tests {
         assert_eq!(w.elapsed.as_deref(), Some("1m 12s"));
         assert_eq!(w.tokens.as_deref(), Some("1.2k"));
         assert_eq!(w.label(), "Cogitating… · 1 dk 12 sn · ↓ 1.2k token · thinking");
+    }
+
+    #[test]
+    fn the_spinner_is_still_found_under_tips_todos_and_with_trailing_hints() {
+        let tip = analyze(&screen("✻ Bamboozling… (12s · ↓ 3 tokens)\n  ⎿  Tip: Use /btw to ask a side question"));
+        assert_eq!(tip.working.expect("tip").verb, "Bamboozling");
+        let todos = analyze(&screen("✶ Shimmying… (4s)\n  ☐ write tests\n  ☒ read code"));
+        assert_eq!(todos.working.expect("todos").verb, "Shimmying");
+        let hint = analyze(&screen("✻ Pondering… (31s · ↓ 1.2k tokens) ctrl+b to run in background"));
+        let w = hint.working.expect("hint");
+        assert_eq!(w.elapsed.as_deref(), Some("31s"));
+        assert_eq!(w.tokens.as_deref(), Some("1.2k"));
+        let dots = analyze(&screen("✽ Moseying... (2s)"));
+        assert_eq!(dots.working.expect("dots").verb, "Moseying");
     }
 
     #[test]

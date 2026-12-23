@@ -76,6 +76,9 @@ pub(super) fn draw_block(
             summary,
             action,
         } => draw_delegation_error(dl, painter, theme, rect, title, summary, action),
+        MinisturBlock::ChoiceCard { header, question, options } => {
+            super::cards::draw_choice_card(dl, painter, theme, rect, header, question, options, motion)
+        }
         MinisturBlock::ApprovalCard {
             command,
             description,

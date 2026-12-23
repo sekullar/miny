@@ -46,6 +46,9 @@ pub fn required_level(request: &Request) -> Level {
         | Request::Ack { .. }
         | Request::Events { .. } => Level::Observe,
         Request::Decide { .. } => Level::Approve,
+        // Picking a listed option answers a prompt; typing free text is sending a message.
+        Request::Choose { text: None, .. } => Level::Approve,
+        Request::Choose { text: Some(_), .. } => Level::Full,
         Request::SendMessage { .. } | Request::Start { .. } | Request::Stop { .. } => Level::Full,
     }
 }
@@ -201,7 +204,7 @@ mod tests {
     fn all_requests() -> Vec<Request> {
         vec![
             Request::List,
-            Request::Snapshot { session: "s".into() },
+            Request::Snapshot { session: "s".into(), older: false },
             Request::Subscribe { session: "s".into() },
             Request::Unsubscribe { session: "s".into() },
             Request::Ack { seq: 1 },
@@ -211,6 +214,8 @@ mod tests {
                 approval: "a".into(),
                 decision: Decision::Deny,
             },
+            Request::Choose { session: "s".into(), number: 1, text: None },
+            Request::Choose { session: "s".into(), number: 3, text: Some("x".into()) },
             Request::SendMessage { session: "s".into(), text: "x".into() },
             Request::Start { agent: Agent::Claude, cwd: "C:\\x".into() },
             Request::Stop { session: "s".into() },

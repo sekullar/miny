@@ -7,7 +7,7 @@
 
 ## Rust dependencies
 
-Miny is built on open-source Rust crates (among them `alacritty_terminal`, `winit`, `softbuffer`, `tiny-skia`, `fontdue`, `ttf-parser`), each under its own license (mostly MIT / Apache-2.0). Run `cargo tree` for the full list.
+Miny is built on open-source Rust crates (among them `alacritty_terminal`, `winit`, `softbuffer`, `tiny-skia`, `fontdue`, `ttf-parser`, `qrcodegen`), each under its own license (mostly MIT / Apache-2.0). Run `cargo tree` for the full list.
 
 ## Trademarks
 

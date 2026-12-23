@@ -422,7 +422,7 @@ pub fn draw_sidebar_live(
         draw_text_centered(
             dl,
             painter,
-            "Oturum ya da proje ara",
+            "Oturum, proje ya da mesaj ara",
             text_x,
             search_box.y,
             search_box.h,
@@ -1405,7 +1405,7 @@ pub fn draw_sidebar(
     draw_text_centered(
         dl,
         painter,
-        "Oturum ya da proje ara",
+        "Oturum, proje ya da mesaj ara",
         placeholder_x,
         search_box.y,
         search_box.h,

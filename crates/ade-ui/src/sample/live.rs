@@ -166,6 +166,7 @@ pub fn ui_state_code() -> UiState {
             .collect(),
         agy_popover: None,
         claude_popover: None,
+        codex_popover: None,
         banner: None,
         toast: None,
         picker: Picker::default(),

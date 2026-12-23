@@ -63,6 +63,8 @@ pub trait Backend {
     fn sessions(&self) -> Vec<SessionInfo>;
     /// The latest blocks of one session, serialised to at most `max_bytes`; `None` if unknown.
     fn snapshot(&mut self, session: &str, max_bytes: usize) -> Option<Value>;
+    /// Load more of a session's conversation history before the next snapshot (best effort).
+    fn load_older(&mut self, _session: &str) {}
     /// Type `text` into the session as if the user had sent it. Only called for devices allowed
     /// to send, with a validated session id and text.
     fn send_message(&mut self, _session: &str, _text: &str) -> Result<(), RemoteError> {
@@ -70,6 +72,10 @@ pub trait Backend {
     }
     /// Answer the permission card the session is waiting on.
     fn decide(&mut self, _session: &str, _decision: Decision) -> Result<(), RemoteError> {
+        Err(RemoteError::new(ErrorCode::Unsupported, "not available in this version"))
+    }
+    /// Pick option `number` of the menu the session shows, typing `text` for a free-text option.
+    fn choose(&mut self, _session: &str, _number: u8, _text: Option<&str>) -> Result<(), RemoteError> {
         Err(RemoteError::new(ErrorCode::Unsupported, "not available in this version"))
     }
 }
@@ -245,7 +251,7 @@ impl Service {
                 self.record(now_ms, device, "unsubscribe", Some(session));
                 Ok(Value::object(vec![("subscribed", Value::Bool(false))]))
             }
-            Request::Snapshot { session } => {
+            Request::Snapshot { session, older } => {
                 let subscribed = self
                     .subscriptions
                     .get(&device)
@@ -255,6 +261,9 @@ impl Service {
                         ErrorCode::Forbidden,
                         "subscribe to the session first",
                     ));
+                }
+                if *older {
+                    backend.load_older(session);
                 }
                 let snapshot = backend
                     .snapshot(session, SNAPSHOT_MAX_BYTES)
@@ -303,6 +312,14 @@ impl Service {
                 backend.decide(session, *decision)?;
                 self.record(now_ms, device, "decide", Some(session));
                 Ok(Value::object(vec![("decided", Value::Bool(true))]))
+            }
+            Request::Choose { session, number, text } => {
+                if !backend.sessions().iter().any(|s| s.id == *session) {
+                    return Err(not_found());
+                }
+                backend.choose(session, *number, text.as_deref())?;
+                self.record(now_ms, device, "choose", Some(session));
+                Ok(Value::object(vec![("chosen", Value::Bool(true))]))
             }
             // Allowed for this device's level, but not implemented in this version yet.
             Request::Start { .. } | Request::Stop { .. } => Err(RemoteError::new(
@@ -489,6 +506,7 @@ mod tests {
     struct Recorder {
         sent: Vec<(String, String)>,
         decided: Vec<(String, Decision)>,
+        chosen: Vec<(String, u8, Option<String>)>,
         waiting: bool,
     }
 
@@ -514,10 +532,43 @@ mod tests {
             self.decided.push((session.into(), decision));
             Ok(())
         }
+        fn choose(&mut self, session: &str, number: u8, text: Option<&str>) -> Result<(), RemoteError> {
+            self.chosen.push((session.into(), number, text.map(str::to_owned)));
+            Ok(())
+        }
     }
 
     fn call_with(service: &mut Service, device: DeviceId, text: &str, backend: &mut Recorder) -> Value {
         json::parse(&service.handle(device, text, backend, 0), 1 << 20).unwrap()
+    }
+
+    #[test]
+    fn options_are_picked_by_approvers_but_typing_an_answer_needs_full_access() {
+        let mut s = Service::new();
+        let obs = paired(&mut s, Level::Observe);
+        let approve = paired(&mut s, Level::Approve);
+        let full = paired(&mut s, Level::Full);
+        let mut b = Recorder { sent: vec![], decided: vec![], chosen: vec![], waiting: false };
+        let pick = r#"{"v":1,"id":1,"op":"choose","session":"s1","number":2}"#;
+        let typed = r#"{"v":1,"id":2,"op":"choose","session":"s1","number":3,"text":"mor"}"#;
+        assert_eq!(error_code(&call_with(&mut s, obs, pick, &mut b)), "forbidden");
+        assert!(ok(&call_with(&mut s, approve, pick, &mut b)));
+        assert_eq!(error_code(&call_with(&mut s, approve, typed, &mut b)), "forbidden");
+        assert!(ok(&call_with(&mut s, full, typed, &mut b)));
+        assert_eq!(
+            b.chosen,
+            [("s1".to_owned(), 2, None), ("s1".to_owned(), 3, Some("mor".to_owned()))]
+        );
+        for bad in [
+            r#"{"v":1,"id":3,"op":"choose","session":"s1","number":0}"#,
+            r#"{"v":1,"id":3,"op":"choose","session":"s1","number":10}"#,
+            r#"{"v":1,"id":3,"op":"choose","session":"s1"}"#,
+        ] {
+            assert_eq!(error_code(&call_with(&mut s, full, bad, &mut b)), "bad-request");
+        }
+        let unknown = r#"{"v":1,"id":4,"op":"choose","session":"zz","number":1}"#;
+        assert_eq!(error_code(&call_with(&mut s, full, unknown, &mut b)), "not-found");
+        assert!(s.log().any(|l| l.action == "choose"));
     }
 
     #[test]
@@ -526,7 +577,7 @@ mod tests {
         let obs = paired(&mut s, Level::Observe);
         let approve = paired(&mut s, Level::Approve);
         let full = paired(&mut s, Level::Full);
-        let mut b = Recorder { sent: vec![], decided: vec![], waiting: false };
+        let mut b = Recorder { sent: vec![], decided: vec![], chosen: vec![], waiting: false };
         let send = r#"{"v":1,"id":1,"op":"send","session":"s1","text":"merhaba"}"#;
         assert_eq!(error_code(&call_with(&mut s, obs, send, &mut b)), "forbidden");
         assert_eq!(error_code(&call_with(&mut s, approve, send, &mut b)), "forbidden");

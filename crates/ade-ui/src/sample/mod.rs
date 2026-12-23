@@ -25,7 +25,7 @@ pub use terminal::{code_terminal_main, code_terminal_ram_session};
 pub use types::{
     AgyPopoverGroup, ChildSessionItem, CodeTerminalData, ContextRing, CornerBadge,
     DelegationBlockStatus, GpuPromptData, McpPanelData, McpServerOption, McpServerStatus,
-    MinisturAttachment, MinisturBlock, MinisturData, MinisturEmptyState, MinisturToolRow,
+    ChoiceCardOption, MinisturAttachment, MinisturBlock, MinisturData, MinisturEmptyState, MinisturToolRow,
     ProjectGroup, Provider, QuotaBarData,
     QuotaChipData, QuotaProviderData, QuotaScenario, RamWarningData, SessionHeaderData,
     SessionItem, SidebarData, SpanKind, StyledSpan, SubtextTone, TabItem, TermLineBg,
