@@ -89,6 +89,10 @@ pub enum HitTarget {
     SettingsToggleFinishSound,
     SettingsRemoteToggle,
     SettingsRemoteAction,
+    /// Remote-management pop-up body (swallows clicks).
+    RemotePanel,
+    /// Remote-management pop-up close chip.
+    RemoteClose,
     /// Settings panel terminal font scale step (`-1` decrease, `+1` increase).
     SettingsFontStep(i8),
     /// Settings panel `"Claude durum ve kota okuma"` toggle.
@@ -179,6 +183,7 @@ impl HitTarget {
                 | HitTarget::TitleDrag
                 | HitTarget::McpPanel
                 | HitTarget::SettingsPanel
+                | HitTarget::RemotePanel
                 | HitTarget::QuotaPopover
                 | HitTarget::WelcomeStart
         )
@@ -218,10 +223,12 @@ impl HitTarget {
                 .settings_panel
                 .as_ref()
                 .is_some_and(|s| s.claude_status_enabled),
-            HitTarget::SettingsRemoteAction => state
-                .settings_panel
-                .as_ref()
-                .is_some_and(|s| !s.remote_action.is_empty()),
+            HitTarget::SettingsRemoteAction => {
+                state.settings_panel.as_ref().is_some_and(|s| !s.remote_action.is_empty())
+                    || state.remote_panel.as_ref().is_some_and(|s| {
+                        !s.action.is_empty() && !matches!(s.stage, crate::state::RemoteStage::Off)
+                    })
+            }
             HitTarget::PickerBrowse => !state.picker.browse_open,
             _ => true,
         }
@@ -240,6 +247,8 @@ impl HitTarget {
             HitTarget::NewTab,
             HitTarget::NewSession,
             HitTarget::FeatureEntry(0),
+            HitTarget::RemotePanel,
+            HitTarget::RemoteClose,
             HitTarget::SearchBox,
             HitTarget::SessionRow(sid.clone()),
             HitTarget::SessionRowMenu(sid.clone()),
@@ -672,6 +681,18 @@ fn build_hit_map<M: TextMeasure>(
             map.push(*r, HitTarget::SettingsTool(i as u8));
         }
         map.push(sl.close_btn, HitTarget::SettingsClose);
+    }
+
+    // 9c. Remote-management pop-up (above Settings, below the confirm dialog)
+    if let Some(panel) = &state.remote_panel {
+        map.push(full_window, HitTarget::None);
+        let rl = crate::remote_panel::compute_remote_panel_layout(layout);
+        map.push(rl.card, HitTarget::RemotePanel);
+        map.push(rl.close_btn, HitTarget::RemoteClose);
+        map.push(rl.toggle, HitTarget::SettingsRemoteToggle);
+        if !panel.action.is_empty() && !matches!(panel.stage, crate::state::RemoteStage::Off) {
+            map.push(rl.action, HitTarget::SettingsRemoteAction);
+        }
     }
 
     // 10. Topmost modal confirmation dialog (blocks everything underneath)

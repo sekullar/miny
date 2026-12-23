@@ -33,7 +33,10 @@ BrandingText "Miny ${VERSION}"
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "Turkish"
 
-VIProductVersion "${VERSION}.0"
+!ifndef VIVERSION
+  !define VIVERSION "${VERSION}.0"
+!endif
+VIProductVersion "${VIVERSION}"
 VIAddVersionKey "ProductName" "Miny"
 VIAddVersionKey "FileDescription" "Miny installer"
 VIAddVersionKey "FileVersion" "${VERSION}"

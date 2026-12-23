@@ -147,6 +147,7 @@ pub fn open_tabs_default() -> Vec<String> {
 pub fn ui_state_code() -> UiState {
     UiState {
         features: Vec::new(),
+        remote_panel: None,
         window_button_hover: [0.0; 3],
         window_button_pressed: [false; 3],
         sessions: sessions_default_code(),

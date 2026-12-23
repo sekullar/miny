@@ -36,11 +36,19 @@ pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-pub fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
+/// Up to four numeric parts. A fourth part is a patch release: `0.1.9.1` (tags, installers) and
+/// `0.1.9-1` (Cargo cannot hold four parts) are the same version. A non-numeric suffix such as
+/// `-beta` is ignored.
+pub fn parse_version(v: &str) -> Option<(u64, u64, u64, u64)> {
     let v = v.trim().trim_start_matches(['v', 'V']);
-    let core = v.split(['-', '+']).next()?;
-    let mut it = core.split('.').map(|p| p.parse::<u64>().ok());
-    Some((it.next()??, it.next().flatten().unwrap_or(0), it.next().flatten().unwrap_or(0)))
+    let core = v.split('+').next()?;
+    let mut it = core.split(['.', '-']).map(|p| p.parse::<u64>().ok());
+    Some((
+        it.next()??,
+        it.next().flatten().unwrap_or(0),
+        it.next().flatten().unwrap_or(0),
+        it.next().flatten().unwrap_or(0),
+    ))
 }
 
 pub fn is_newer(latest: &str, current: &str) -> bool {
@@ -324,7 +332,12 @@ mod tests {
         assert!(!is_newer("0.1.0", "0.1.0"));
         assert!(!is_newer("0.1.0", "0.1.1"));
         assert!(!is_newer("garbage", "0.1.0"));
-        assert_eq!(parse_version("v1.2.3-beta"), Some((1, 2, 3)));
+        assert_eq!(parse_version("v1.2.3-beta"), Some((1, 2, 3, 0)));
+        assert_eq!(parse_version("v0.1.9.1"), Some((0, 1, 9, 1)));
+        assert_eq!(parse_version("0.1.9-1"), Some((0, 1, 9, 1)));
+        assert!(is_newer("v0.1.9.1", "0.1.9"));
+        assert!(!is_newer("v0.1.9.1", "0.1.9-1"));
+        assert!(is_newer("0.1.10", "0.1.9.1"));
     }
 
     #[test]

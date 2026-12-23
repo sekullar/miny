@@ -12,6 +12,7 @@ pub const CLOCK_SVG: &str = include_str!("../assets/icons/clock.svg");
 pub const CHEVRON_DOWN_SVG: &str = include_str!("../assets/icons/chevron-down.svg");
 pub const CHEVRON_UP_SVG: &str = include_str!("../assets/icons/chevron-up.svg");
 pub const TERMINAL_SVG: &str = include_str!("../assets/icons/terminal.svg");
+pub const PHONE_SVG: &str = include_str!("../assets/icons/phone.svg");
 pub const CHECK_SVG: &str = include_str!("../assets/icons/check.svg");
 
 /// Render an embedded stroke-based SVG icon into `dl` at logical `(x, y)` with square `size`.

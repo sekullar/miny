@@ -280,11 +280,17 @@ pub fn draw_sidebar_live(
             false,
         );
         let status_w = measure_width(painter, &entry.status, FONT_SMALL, FontFamily::Ui, Weight::Regular);
+        let mut label_x = vis.x + 12.0;
+        if entry.icon == "phone" {
+            let tint = if entry.active { c.accent_nane } else { lerp_rgba(c.text_soluk, c.text_baslik, im.hover) };
+            crate::icons::draw_embedded_svg(dl, crate::icons::PHONE_SVG, label_x, vis.y + (vis.h - 16.0) * 0.5, 16.0, tint);
+            label_x += 24.0;
+        }
         draw_text_centered(
             dl,
             painter,
             &entry.label,
-            vis.x + 12.0,
+            label_x,
             vis.y,
             vis.h,
             FONT_SMALL,
@@ -292,7 +298,7 @@ pub fn draw_sidebar_live(
             Weight::Bold,
             lerp_rgba(c.text_govde, c.text_baslik, im.hover),
             TextAlign::Left,
-            Some((vis.w - 24.0 - status_w - 8.0).max(40.0)),
+            Some((vis.w - (label_x - vis.x) - 12.0 - status_w - 8.0).max(40.0)),
         );
         draw_text_centered(
             dl,

@@ -218,6 +218,42 @@ impl RemoteHub {
         link_label(&self.link).to_owned()
     }
 
+    /// What the pop-up shows, derived from the same state as the Settings row.
+    pub fn panel(&self, now_ms: u64) -> ade_ui::RemotePanelData {
+        use ade_ui::RemoteStage;
+        let stage = if self.load_failed {
+            RemoteStage::Problem(
+                "Eşleşme kaydı okunamadı. Dosya silinmedi; bozuksa telefonu yeniden eşleştirmek için dosyayı kaldırman gerekir.".into(),
+            )
+        } else if let Some(p) = self.pending(now_ms) {
+            RemoteStage::Approval(p.name)
+        } else if let Some(code) = self.code_text(now_ms) {
+            RemoteStage::Code(code.to_owned())
+        } else if let Some((_, name, _)) = self.paired_device() {
+            RemoteStage::Paired {
+                name,
+                online: matches!(self.link, Link::Ready { phone_online: true, .. }),
+            }
+        } else {
+            RemoteStage::Ready
+        };
+        let link_note = match &self.link {
+            Link::Starting => "Phoneix aranıyor…".to_owned(),
+            Link::PhoneixMissing => "Phoneix çalışmıyor; telefonla bağlantı için açık olması gerekir.".to_owned(),
+            Link::PhoneOutdated => "Telefondaki Phoneix güncel değil.".to_owned(),
+            Link::WaitingPermission => "Telefonda Phoneix'ten Miny'ye izin vermen bekleniyor.".to_owned(),
+            Link::Denied => "Telefonda Phoneix, Miny'nin kullanımını reddetti.".to_owned(),
+            Link::Ready { via: Some(via), .. } => format!("Phoneix bağlı ({})", via_label(via)),
+            Link::Ready { .. } => "Phoneix bağlı".to_owned(),
+        };
+        ade_ui::RemotePanelData {
+            stage,
+            status: self.status_text(now_ms),
+            link_note,
+            action: self.action_label(now_ms).to_owned(),
+        }
+    }
+
     /// Two words for the sidebar `Features` entry, and whether the feature is working right now.
     pub fn short_status(&self, now_ms: u64) -> (String, bool) {
         if self.load_failed {

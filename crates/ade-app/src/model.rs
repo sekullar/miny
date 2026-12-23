@@ -2321,12 +2321,30 @@ impl AppModel {
     }
 
     /// The sidebar `Features` list: remote management with its current state.
+    /// Data of the remote-management pop-up for the current state.
+    fn build_remote_panel(&self) -> ade_ui::RemotePanelData {
+        match &self.remote {
+            Some(hub) => hub.panel(crate::remote::now_ms()),
+            None => ade_ui::RemotePanelData {
+                stage: ade_ui::RemoteStage::Off,
+                status: "Kapalı".into(),
+                link_note: String::new(),
+                action: String::new(),
+            },
+        }
+    }
+
     fn build_features(&self) -> Vec<FeatureEntry> {
         let (status, active) = match &self.remote {
             Some(hub) => hub.short_status(crate::remote::now_ms()),
             None => ("Kapalı".to_owned(), false),
         };
-        vec![FeatureEntry { label: "Uzaktan yönetme".into(), status, active }]
+        vec![FeatureEntry {
+            icon: "phone".into(),
+            label: "Uzaktan yönetme".into(),
+            status,
+            active,
+        }]
     }
 
     fn remote_row_status(&self, now_ms: u64) -> (String, String) {
@@ -2938,6 +2956,9 @@ impl AppModel {
             self.sync_remote_prompt(crate::remote::now_ms());
         }
         self.ui.features = self.build_features();
+        if self.ui.remote_panel.is_some() {
+            self.ui.remote_panel = Some(self.build_remote_panel());
+        }
         let closed_metadata: Vec<_> = self
             .manager
             .sessions()
@@ -5030,6 +5051,7 @@ impl AppModel {
                 self.ui.mcp_panel = None;
                 self.mcp_panel_session = None;
                 self.ui.settings_panel = None;
+                self.ui.remote_panel = None;
                 self.pending_termination = None;
                 self.pending_mcp_apply = None;
                 if self.agy_popover_open || self.claude_popover_open {
@@ -5505,13 +5527,20 @@ impl AppModel {
                 Effects::damage(DamageKind::Chrome)
             }
             HitTarget::FeatureEntry(_) => {
-                // The feature's controls live in Settings; the sidebar entry is the shortcut.
-                if self.ui.settings_panel.is_none() {
-                    self.reduce_hit(HitTarget::Settings, (0.0, 0.0))
-                } else {
-                    Effects::damage(DamageKind::None)
-                }
+                self.ui.picker.open = false;
+                self.ui.context_menu = None;
+                self.ui.mcp_panel = None;
+                self.mcp_panel_session = None;
+                self.ui.search_focused = false;
+                self.ui.settings_panel = None;
+                self.ui.remote_panel = Some(self.build_remote_panel());
+                Effects::damage(DamageKind::Chrome)
             }
+            HitTarget::RemoteClose => {
+                self.ui.remote_panel = None;
+                Effects::damage(DamageKind::Chrome)
+            }
+            HitTarget::RemotePanel => Effects::damage(DamageKind::None),
             HitTarget::SettingsClose => {
                 self.ui.settings_panel = None;
                 Effects::damage(DamageKind::Chrome)
@@ -5694,19 +5723,22 @@ impl AppModel {
                             self.ui.confirm = None;
                         }
                         self.pending_remote = None;
-                    } else if hub.start_pairing(now)
-                        && let Some(code) = hub.code_text(now).map(str::to_owned)
-                    {
-                        self.pending_remote = Some(crate::remote::RemoteConfirm::ShowCode);
-                        self.ui.confirm = Some(Confirm {
-                            title: REMOTE_CODE_TITLE.into(),
-                            body: format!(
-                                "Telefondaki Miny uygulamasında şu kodu gir (2 dakika geçerli):\n\n{code}"
-                            ),
-                            ok: "Tamam".into(),
-                            cancel: "İptal".into(),
-                            destructive: false,
-                        });
+                    } else if hub.start_pairing(now) {
+                        // With the pop-up open it shows the code itself; Settings uses a dialog.
+                        if self.ui.remote_panel.is_none()
+                            && let Some(code) = hub.code_text(now).map(str::to_owned)
+                        {
+                            self.pending_remote = Some(crate::remote::RemoteConfirm::ShowCode);
+                            self.ui.confirm = Some(Confirm {
+                                title: REMOTE_CODE_TITLE.into(),
+                                body: format!(
+                                    "Telefondaki Miny uygulamasında şu kodu gir (2 dakika geçerli):\n\n{code}"
+                                ),
+                                ok: "Tamam".into(),
+                                cancel: "İptal".into(),
+                                destructive: false,
+                            });
+                        }
                     }
                 }
                 self.sync_ui();
@@ -6068,6 +6100,13 @@ impl AppModel {
             return match key {
                 AppKey::Escape => self.reduce_hit(HitTarget::ConfirmCancel, (0.0, 0.0)),
                 AppKey::Enter => self.reduce_hit(HitTarget::ConfirmOk, (0.0, 0.0)),
+                _ => Effects::damage(DamageKind::None),
+            };
+        }
+
+        if self.ui.remote_panel.is_some() {
+            return match key {
+                AppKey::Escape => self.reduce_hit(HitTarget::RemoteClose, (0.0, 0.0)),
                 _ => Effects::damage(DamageKind::None),
             };
         }
@@ -7173,6 +7212,40 @@ mod tests {
         assert!(!model.remote_enabled());
         assert!(model.remote_handle_wire("{}", 0).is_none());
         model.manager.terminate_all();
+    }
+
+    #[test]
+    fn remote_popup_opens_from_features_shows_the_code_itself_and_closes() {
+        use ade_ui::RemoteStage;
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut model = AppModel::new(Arc::new(|| {}));
+        model.sync_ui();
+        assert_eq!(model.ui.features.len(), 1);
+        assert_eq!(model.ui.features[0].icon, "phone");
+        assert_eq!(model.ui.features[0].status, "Kapalı");
+
+        model.reduce_hit(HitTarget::FeatureEntry(0), (0.0, 0.0));
+        assert_eq!(model.ui.remote_panel.as_ref().map(|p| p.stage.clone()), Some(RemoteStage::Off));
+        assert!(model.ui.settings_panel.is_none());
+
+        // The pop-up's own switch turns the feature on; no phone yet.
+        model.set_remote_enabled_at(true, None);
+        model.sync_ui();
+        assert_eq!(model.ui.remote_panel.as_ref().map(|p| p.stage.clone()), Some(RemoteStage::Ready));
+
+        // Pairing shows the code inside the pop-up, without a second dialog.
+        model.reduce_hit(HitTarget::SettingsRemoteAction, (0.0, 0.0));
+        assert!(model.ui.confirm.is_none(), "the pop-up shows the code itself");
+        let code = model.remote.as_ref().unwrap().code_text(crate::remote::now_ms()).unwrap().to_owned();
+        assert_eq!(model.ui.remote_panel.as_ref().map(|p| p.stage.clone()), Some(RemoteStage::Code(code)));
+        assert_eq!(model.ui.remote_panel.as_ref().unwrap().action, "İptal");
+
+        // Cancel, then Esc closes the pop-up.
+        model.reduce_hit(HitTarget::SettingsRemoteAction, (0.0, 0.0));
+        assert_eq!(model.ui.remote_panel.as_ref().map(|p| p.stage.clone()), Some(RemoteStage::Ready));
+        model.reduce_hit(HitTarget::RemoteClose, (0.0, 0.0));
+        assert!(model.ui.remote_panel.is_none());
+        model.set_remote_enabled_at(false, None);
     }
 
     #[test]

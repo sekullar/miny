@@ -10,9 +10,7 @@ fn main() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let (w, h) = (1280.0_f32, 720.0_f32);
     let mut state = ade_ui::sample::ui_state_code();
-    state.features = vec![ade_ui::FeatureEntry { label: "Uzaktan yönetme".into(), status: "Bağlı".into(), active: true }];
-    state.settings_panel = None;
-    let _settings = Some(SettingsPanelData {
+    state.settings_panel = Some(SettingsPanelData {
         view_mode: ViewMode::Code,
         color_theme: ColorTheme::Nane,
         ram_threshold_label: "1,5 GB".into(),

@@ -558,9 +558,39 @@ pub struct SettingsPanelData {
     pub remote_action: String,
 }
 
+/// What the remote-management pop-up shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteStage {
+    /// Feature switched off.
+    Off,
+    /// On, no phone paired, no code yet.
+    Ready,
+    /// A one-time pairing code is on screen.
+    Code(String),
+    /// A phone entered the code and waits for approval on this computer.
+    Approval(String),
+    Paired { name: String, online: bool },
+    /// Something is wrong (for example the stored pairing could not be read).
+    Problem(String),
+}
+
+/// Data of the remote-management pop-up (`Features` entry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemotePanelData {
+    pub stage: RemoteStage,
+    /// One-line state of the paired phone.
+    pub status: String,
+    /// How the link to the phone works right now (Phoneix state).
+    pub link_note: String,
+    /// Label of the main button; empty hides it.
+    pub action: String,
+}
+
 /// One entry of the sidebar `Features` list (a feature the user can switch on, with its state).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeatureEntry {
+    /// Icon stem (`phone`); empty draws none.
+    pub icon: String,
     pub label: String,
     /// Short state shown on the right (`Kapalı`, `Bağlı`, ...).
     pub status: String,
@@ -573,6 +603,8 @@ pub struct FeatureEntry {
 pub struct UiState {
     /// Entries of the sidebar `Features` list; empty shows `Henüz bir şey yok`.
     pub features: Vec<FeatureEntry>,
+    /// Open remote-management pop-up.
+    pub remote_panel: Option<RemotePanelData>,
     /// Animated hover amount for minimize, maximize, and close controls.
     pub window_button_hover: [f32; 3],
     pub window_button_pressed: [bool; 3],
@@ -675,6 +707,7 @@ impl Default for UiState {
             mcp_panel: None,
             settings_panel: None,
             features: Vec::new(),
+            remote_panel: None,
             gpu_prompt: None,
             header_override: None,
             ram_warning_threshold_bytes: RAM_HIGH_THRESHOLD_BYTES,
@@ -843,6 +876,7 @@ impl UiState {
             mcp_panel: legacy.mcp_panel,
             settings_panel: None,
             features: Vec::new(),
+            remote_panel: None,
             gpu_prompt: legacy.gpu_prompt,
             header_override: Some(legacy.header),
             ram_warning_threshold_bytes: RAM_HIGH_THRESHOLD_BYTES,

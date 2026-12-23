@@ -2107,6 +2107,8 @@ fn mark_target_region(target: &HitTarget, dmg: &mut MotionDamage) {
         | HitTarget::SettingsToggleFinishSound
         | HitTarget::SettingsRemoteToggle
         | HitTarget::SettingsRemoteAction
+        | HitTarget::RemotePanel
+        | HitTarget::RemoteClose
         | HitTarget::SettingsFontStep(_)
         | HitTarget::SettingsToggleClaudeStatus
         | HitTarget::SettingsToggleClaudeProbe
@@ -2582,7 +2584,7 @@ mod tests {
             }
         }
         assert!(interactive_count >= 40, "expected >= 40 interactive HitTarget variants, got {interactive_count}");
-        assert_eq!(non_interactive_count, 7);
+        assert_eq!(non_interactive_count, 8);
     }
 
     #[test]

@@ -1743,6 +1743,7 @@ impl ApplicationHandler<Wake> for App {
                 // detach the terminal from live bottom output.
                 let overlay_open = self.model.ui.picker.open
                     || self.model.ui.settings_panel.is_some()
+                    || self.model.ui.remote_panel.is_some()
                     || self.model.ui.confirm.is_some()
                     || self.model.ui.context_menu.is_some()
                     || self.model.ui.mcp_panel.is_some()

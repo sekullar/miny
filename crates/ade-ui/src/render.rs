@@ -818,6 +818,10 @@ where
         }
     }
 
+    if let Some(panel) = &state.remote_panel {
+        crate::remote_panel::draw_remote_panel(dl, painter, theme, &layout, panel, Some(&state.motion));
+    }
+
     if let Some(settings) = &state.settings_panel {
         let sl = compute_settings_panel_layout(&layout);
         let start_idx = dl.commands.len();
