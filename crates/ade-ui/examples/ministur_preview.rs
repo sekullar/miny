@@ -11,7 +11,7 @@ fn main() {
     let has = |f: &str| flags.iter().any(|x| x == f);
     let long = has("long");
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let (w, h) = if has("narrow") { (960.0_f32, 640.0_f32) } else { (1280.0_f32, 720.0_f32) };
+    let (w, h) = if has("tiny") { (760.0_f32, 640.0_f32) } else if has("narrow") { (960.0_f32, 640.0_f32) } else { (1280.0_f32, 720.0_f32) };
     let mut state = ade_ui::sample::ui_state_code();
     state.view_mode = ViewMode::Ministur;
     let mut d = ade_ui::sample::ministur_main();
@@ -44,6 +44,10 @@ fn main() {
             model: Some("Opus".into()),
             folder: Some(r"C:\projeler\miny".into()),
         });
+    }
+    if has("chips") {
+        d.chips = vec![("Düzenlemeler: önce sor".into(), false)];
+        d.model_label = Some("Opus".into());
     }
     if !has("nocomposer") { d.composer_text = Some("yazıyorum ".into()); }
     if has("select") {

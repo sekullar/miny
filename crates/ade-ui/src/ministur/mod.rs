@@ -1091,6 +1091,10 @@ fn draw_ministur_composer(
     let model_w = data.model_label.as_deref().map_or(0.0, |l| {
         measure_width(painter, l, FONT_SMALL - 0.5, FontFamily::Ui, Weight::Regular) + 14.0
     });
+    // Chips never run under the model label / send button on a narrow window.
+    let send_w_early =
+        measure_width(painter, &data.send_label, FONT_SMALL, FontFamily::Ui, Weight::Bold) + 32.0;
+    let chip_limit = in_rect.x + in_rect.w - 14.0 - send_w_early - 8.0 - if model_w > 0.0 { model_w + 8.0 } else { 0.0 };
     if data.chips.is_empty() && data.quick_replies.is_empty() {
         draw_text_centered(
             dl,
@@ -1110,6 +1114,9 @@ fn draw_ministur_composer(
         for (label, active) in &data.chips {
             let cw =
                 measure_width(painter, label, FONT_SMALL, FontFamily::Ui, Weight::Regular) + 20.0;
+            if cx + cw > chip_limit {
+                break;
+            }
             let chip_rect = Rect::new(cx, bar_y + 1.0, cw, 30.0);
             if *active {
                 fill_rect(dl, chip_rect, c.bg_chip_aktif, R_SMALL_BTN);

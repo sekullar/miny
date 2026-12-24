@@ -760,8 +760,53 @@ mod claude {
                 && line.as_bytes()[1] == b':'
                 && (line.as_bytes()[2] == b'\\' || line.as_bytes()[2] == b'/'))
             || line.starts_with("~/")
+            || line.starts_with("~\\")
             || line.starts_with("/Users/")
             || line.starts_with("/home/")
+    }
+
+    /// `/resume   Resume a previous conversation`: one entry of Claude's slash-command menu.
+    fn is_slash_menu_entry(line: &str) -> bool {
+        let t = line.trim_start();
+        let Some(rest) = t.strip_prefix('/') else { return false };
+        let name_len = rest
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || matches!(c, ':' | '-' | '_'))
+            .count();
+        if name_len == 0 {
+            return false;
+        }
+        let after: String = rest.chars().skip(name_len).collect();
+        after.starts_with("  ") && !after.trim().is_empty()
+    }
+
+    /// While the slash menu is open Claude draws it BELOW the prompt box. Drop everything after the
+    /// box's bottom rule so the menu never turns into chat text and the box is still recognised.
+    fn without_slash_menu<'a>(lines: &'a [&'a str]) -> &'a [&'a str] {
+        let Some(last_rule) = lines.iter().rposition(|l| is_horizontal_rule(l)) else {
+            return lines;
+        };
+        if lines[last_rule + 1..].iter().any(|l| is_slash_menu_entry(l)) {
+            &lines[..=last_rule]
+        } else {
+            lines
+        }
+    }
+
+    /// Claude's live spinner line: `✻ Pondering…`, `· Befuddling… (12s · ↓ 4 tokens)`, `* Ruminating…`.
+    fn is_spinner_line(cleaned: &str) -> bool {
+        let mut chars = cleaned.chars();
+        let Some(glyph) = chars.next() else { return false };
+        if !matches!(glyph, '✻' | '✽' | '✶' | '✳' | '✢' | '·' | '*') {
+            return false;
+        }
+        let rest: String = chars.collect();
+        let Some(rest) = rest.strip_prefix(' ') else { return false };
+        let word: String = rest.chars().take_while(|c| c.is_alphabetic()).collect();
+        let after = &rest[word.len()..];
+        word.chars().count() >= 3
+            && word.chars().next().is_some_and(char::is_uppercase)
+            && (after.starts_with('…') || after.starts_with("..."))
     }
 
     struct BottomChromeInfo {
@@ -794,6 +839,9 @@ mod claude {
         while cursor > 0 {
             let clean = strip_tui_frame_decorations(lines[cursor - 1]);
             if clean.is_empty() {
+                if is_horizontal_rule(lines[cursor - 1]) {
+                    saw_status_or_rule = true;
+                }
                 cursor -= 1;
                 continue;
             }
@@ -874,8 +922,9 @@ mod claude {
 
     pub(super) fn parse(input: &str, expanded_tools: &HashSet<usize>) -> ParsedMinistur {
         let all_lines: Vec<&str> = input.lines().collect();
+        let all_lines = without_slash_menu(&all_lines);
         let mut notices: Vec<String> = Vec::new();
-        let bottom = find_bottom_chrome_start(&all_lines, &mut notices);
+        let bottom = find_bottom_chrome_start(all_lines, &mut notices);
         let active_lines = &all_lines[..bottom.cut_from];
 
         let mut meta_parts: Vec<String> = Vec::new();
@@ -982,6 +1031,7 @@ mod claude {
                 || (in_tool_output
                     && (raw.starts_with("  ") || raw.starts_with('\t'))
                     && !cleaned.starts_with('⏺')
+                    && !cleaned.starts_with('●')
                     && !cleaned.starts_with('❯')
                     && !cleaned.starts_with('>')
                     && !cleaned.starts_with('+')
@@ -1018,6 +1068,7 @@ mod claude {
                 || cleaned.starts_with("✽ ")
                 || cleaned.starts_with("✶ ")
                 || cleaned.starts_with("✳ ")
+                || is_spinner_line(&cleaned)
                 || contains_braille_spinner(raw);
             let low_clean = cleaned.to_ascii_lowercase();
             let explicit_thinking_line = (low_clean.starts_with("thinking")
@@ -1033,7 +1084,7 @@ mod claude {
                 flush_diff(&mut blocks, &mut diff_lines, &mut diff_file);
                 flush_paragraph(&mut blocks, &mut pending);
                 let label = cleaned
-                    .trim_start_matches(['✻', '✽', '✶', '✳', ' '])
+                    .trim_start_matches(['✻', '✽', '✶', '✳', '✢', '·', '*', ' '])
                     .trim();
                 let display = if label.is_empty()
                     || label.eq_ignore_ascii_case("thinking…")
@@ -1048,7 +1099,7 @@ mod claude {
             }
 
             // Tool calls (`⏺ Read/Search/Grep/Glob/Update/Edit/Write/Bash`)
-            if let Some(body_raw) = cleaned.strip_prefix('⏺') {
+            if let Some(body_raw) = cleaned.strip_prefix('⏺').or_else(|| cleaned.strip_prefix('●')) {
                 let body = body_raw.trim();
                 let parsed_tool = if let Some(t) = strip_tool_prefix(body, &["Read", "View"]) {
                     Some((ToolIconKind::FileRead, "Dosya okudu", t))
@@ -1692,6 +1743,29 @@ pub fn should_refresh(hash: u64, prev: u64) -> bool {
 ────────────────────────────────────────────────────────────────────────────────
   auto mode on (shift+tab to cycle) · ← 1 agent                 ? for shortcuts
 ";
+
+    #[test]
+    fn claude_parser_hides_the_slash_menu_and_shows_the_live_spinner_as_thinking() {
+        let rule = "─".repeat(80);
+        let menu = format!(
+            " ▐▛███▜▌   Claude Code v2.1.318\n▝▜█████▛▘  Sonnet 5.5 · Claude Pro\n  ▘▘ ▝▝    ~\\proj\n\n{rule}\n> /re\n{rule}\n  /resume                       Resume a previous conversation\n  /vercel:workflow              (vercel) Vercel Workflow SDK expert guidance. Use when building\n                                durable workflows and agents\n  /clear                        Start a new session\n"
+        );
+        let p = parse_for_agent(ProcessAgent::Claude, &menu, &HashSet::new());
+        let text = format!("{:?}", p.data.blocks);
+        for leaked in ["resume", "vercel", "/clear", "durable"] {
+            assert!(!text.contains(leaked), "slash menu leaked `{leaked}`: {text}");
+        }
+        assert!(p.data.blocks.iter().all(|b| !matches!(b, MinisturBlock::UserBubble(_))), "{text}");
+
+        let working = format!(
+            " ▐▛███▜▌   Claude Code v2.1.318\n  ▘▘ ▝▝    ~\\proj\n\n> Reply with ok\n\n● ok\n\n· Befuddling… (2/3 · 1s · ↓ 4 tokens)\n\n{rule}\n> \n{rule}\n  auto mode on (shift+tab to cycle)\n"
+        );
+        let p = parse_for_agent(ProcessAgent::Claude, &working, &HashSet::new());
+        let dump = format!("{:?}", p.data.blocks);
+        assert!(!dump.contains('●') && !dump.contains("~\\\\proj"), "{dump}");
+        assert!(matches!(p.data.blocks.last(), Some(MinisturBlock::Thinking(t)) if t.contains("Befuddling")), "{dump}");
+        assert!(matches!(&p.data.blocks[1], MinisturBlock::Paragraph(s) if s[0].text == "ok"), "{dump}");
+    }
 
     #[test]
     fn claude_parser_strips_tui_chrome_banner_rules_placeholder_and_status_line() {

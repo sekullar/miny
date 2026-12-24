@@ -164,6 +164,83 @@ pub fn find_claude_transcript(home: &Path, session: &ClaudeSessionRef) -> Option
     None
 }
 
+/// Bytes of a transcript's start that are searched for its `derived-from` record.
+const DERIVED_HEAD_BYTES: usize = 16 * 1024;
+/// A conversation can be compacted several times; stop following after this many hops.
+const MAX_COMPACTION_HOPS: usize = 6;
+
+/// Conversation ids a transcript was compacted from, read from the `derived-from` record near its
+/// start. Plain forks (a deliberate branch of the conversation) and resumes do not count: only a
+/// record that lists `via: "compact"` makes the parent's conversation continue in this file.
+fn compacted_from(path: &Path) -> Vec<String> {
+    let mut head = vec![0u8; DERIVED_HEAD_BYTES];
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(read) = file.read(&mut head) else {
+        return Vec::new();
+    };
+    head.truncate(read);
+    let text = String::from_utf8_lossy(&head);
+    for line in text.lines().take(40) {
+        if !line.contains("\"derived-from\"") {
+            continue;
+        }
+        let Ok(value) = parse(line) else {
+            continue;
+        };
+        let Some(JsonValue::Array(items)) = obj_get(&value, "sessions") else {
+            continue;
+        };
+        return items
+            .iter()
+            .filter(|i| obj_get(i, "via").and_then(as_str) == Some("compact"))
+            .filter_map(|i| obj_get(i, "id").and_then(as_str))
+            .filter(|id| is_safe_component(id))
+            .map(str::to_owned)
+            .collect();
+    }
+    Vec::new()
+}
+
+/// The conversation that continues `session_id` after Claude Code compacted it into a new
+/// transcript (a new session id), following the chain to its newest link. `None` when the
+/// conversation was not moved. Only the first 16 KB of each transcript in the project folder
+/// is read, so call it when a session is restored, not on a timer.
+pub fn follow_compaction(home: &Path, session: &ClaudeSessionRef) -> Option<String> {
+    let current_file = find_claude_transcript(home, session)?;
+    let dir = current_file.parent()?.to_owned();
+    let mut current = session.session_id.clone();
+    let mut moved = false;
+    for _ in 0..MAX_COMPACTION_HOPS {
+        let mut newest: Option<(std::time::SystemTime, String)> = None;
+        for entry in std::fs::read_dir(&dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Some(id) = path.file_stem().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if id == current || !is_safe_component(id) || !compacted_from(&path).contains(&current) {
+                continue;
+            }
+            let modified = entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            if newest.as_ref().is_none_or(|(t, _)| modified > *t) {
+                newest = Some((modified, id.to_owned()));
+            }
+        }
+        match newest {
+            Some((_, id)) => {
+                current = id;
+                moved = true;
+            }
+            None => break,
+        }
+    }
+    moved.then_some(current)
+}
+
 /// Short, display-ready information about a tool call (no raw input is kept).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct ToolInfo {
@@ -309,6 +386,42 @@ fn is_system_noise(text: &str) -> bool {
         || t.starts_with("Caveat: The messages below were generated")
         || t.starts_with("[Request interrupted")
         || t.starts_with("<ide_")
+        || t.starts_with("<task-notification>")
+        || t.starts_with("<bash-stdout>")
+        || t.starts_with("<bash-stderr>")
+        || t.starts_with("<artifact-content-authored-by-others")
+        || t.starts_with("<user-prompt-submit-hook>")
+        || t.starts_with("This session is being continued from a previous conversation")
+}
+
+/// `<bash-input>ls</bash-input>` (a `!` command typed in Claude) -> `! ls`.
+fn bash_input_text(text: &str) -> Option<String> {
+    let t = text.trim();
+    let inner = t.strip_prefix("<bash-input>")?.strip_suffix("</bash-input>")?;
+    Some(format!("! {}", inner.trim()))
+}
+
+/// Pasted blocks arrive as `<pasted_content id="..">text</pasted_content>`: keep only the text.
+fn strip_paste_wrappers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find("<pasted_content") {
+        let Some(gt) = rest[open..].find('>') else { break };
+        out.push_str(&rest[..open]);
+        let body_start = open + gt + 1;
+        match rest[body_start..].find("</pasted_content>") {
+            Some(end) => {
+                out.push_str(rest[body_start..body_start + end].trim_matches('\n'));
+                rest = &rest[body_start + end + "</pasted_content>".len()..];
+            }
+            None => {
+                out.push_str(&rest[body_start..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `<command-name>/usage</command-name> ... <command-args>x</command-args>` -> `/usage x`.
@@ -359,6 +472,10 @@ pub fn parse_claude_line(line: &str) -> Vec<ItemKind> {
         return out;
     }
     if obj_get(&v, "isMeta").and_then(as_bool) == Some(true) {
+        return out;
+    }
+    // The summary Claude writes after a compaction is context for the model, not a message.
+    if obj_get(&v, "isCompactSummary").and_then(as_bool) == Some(true) {
         return out;
     }
     let ty = obj_get(&v, "type").and_then(as_str).unwrap_or("");
@@ -458,10 +575,15 @@ fn push_user_text(out: &mut Vec<ItemKind>, text: &str) {
         out.push(ItemKind::User(truncate(&cmd, MAX_TEXT_CHARS)));
         return;
     }
+    if let Some(cmd) = bash_input_text(text) {
+        out.push(ItemKind::User(truncate(&cmd, MAX_TEXT_CHARS)));
+        return;
+    }
     if text.trim().is_empty() || is_system_noise(text) {
         return;
     }
-    out.push(ItemKind::User(truncate(text.trim(), MAX_TEXT_CHARS)));
+    let cleaned = strip_paste_wrappers(text);
+    out.push(ItemKind::User(truncate(cleaned.trim(), MAX_TEXT_CHARS)));
 }
 
 /// Incremental reader over one transcript file.
@@ -793,6 +915,29 @@ mod tests {
     }
 
     #[test]
+    fn machine_messages_never_become_user_bubbles() {
+        let user = |c: &str| format!(r#"{{"type":"user","message":{{"content":{c}}}}}"#);
+        for noisy in [
+            r#""<task-notification>\n<task-id>a1</task-id>\n</task-notification>""#,
+            r#""<bash-stdout>out</bash-stdout><bash-stderr></bash-stderr>""#,
+            r#""This session is being continued from a previous conversation that ran out of context.""#,
+            r#""<artifact-content-authored-by-others/>\nsummary""#,
+        ] {
+            assert!(parse_claude_line(&user(noisy)).is_empty(), "{noisy}");
+        }
+        let compact = r#"{"type":"user","isCompactSummary":true,"message":{"content":"Summary of the work"}}"#;
+        assert!(parse_claude_line(compact).is_empty());
+        assert_eq!(
+            parse_claude_line(&user(r#""<bash-input> cd src </bash-input>""#)),
+            vec![ItemKind::User("! cd src".into())]
+        );
+        assert_eq!(
+            parse_claude_line(&user(r#""look: <pasted_content id=\"x\">\nline one\n</pasted_content> ok""#)),
+            vec![ItemKind::User("look: line one ok".into())]
+        );
+    }
+
+    #[test]
     fn slash_commands_become_plain_text() {
         let line = r#"{"type":"user","message":{"content":"<command-name>/usage</command-name><command-args>x</command-args>"}}"#;
         assert_eq!(parse_claude_line(line), vec![ItemKind::User("/usage x".into())]);
@@ -943,6 +1088,31 @@ mod tests {
         while tail.extend_history() {}
         assert_eq!(tail.items().len(), total.min(MAX_ITEMS_EXTENDED));
         assert!(!tail.extend_history() || tail.items().len() == total);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_compacted_conversation_is_followed_to_its_newest_link_but_plain_forks_and_resumes_are_not() {
+        let dir = std::env::temp_dir().join(format!("miny-compact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let project = dir.join("projects").join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let write = |id: &str, sessions: &str| {
+            let head = format!("{{\"type\":\"ai-title\",\"sessionId\":\"{id}\"}}\n{{\"type\":\"derived-from\",\"v\":1,\"sessionId\":\"{id}\",\"sessions\":[{sessions}]}}\n");
+            std::fs::write(project.join(format!("{id}.jsonl")), head).unwrap();
+        };
+        write("aaaa", r#"{"type":"claude_code_session","id":"aaaa","via":"resume"}"#);
+        // compacted and forked from aaaa (what happened to the game session)
+        write("bbbb", r#"{"type":"claude_code_session","id":"aaaa","via":"compact"},{"type":"claude_code_session","id":"aaaa","via":"fork"}"#);
+        write("cccc", r#"{"type":"claude_code_session","id":"bbbb","via":"compact"}"#);
+        // a deliberate branch of aaaa and an unrelated resume must be left alone
+        write("dddd", r#"{"type":"claude_code_session","id":"aaaa","via":"fork"}"#);
+        write("eeee", r#"{"type":"claude_code_session","id":"aaaa","via":"resume"}"#);
+        let session = ClaudeSessionRef::new("aaaa", None);
+        assert_eq!(follow_compaction(&dir, &session).as_deref(), Some("cccc"));
+        assert_eq!(follow_compaction(&dir, &ClaudeSessionRef::new("cccc", None)), None);
+        assert_eq!(follow_compaction(&dir, &ClaudeSessionRef::new("dddd", None)), None);
+        assert_eq!(follow_compaction(&dir, &ClaudeSessionRef::new("missing", None)), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -137,6 +137,9 @@ pub struct ManagedSession {
     temp_mcp_file: Option<PathBuf>,
     selected_mcps: Vec<String>,
     descendant_images: Vec<String>,
+    /// Other agent CLIs (`agy`, `codex`, `claude`) running inside this session's process tree,
+    /// e.g. a task the agent handed to another agent through its shell. Kind names, deduplicated.
+    delegates: Vec<String>,
     launch_notice: Option<String>,
 }
 
@@ -176,6 +179,12 @@ impl ManagedSession {
     /// Latest ToolHelp32 descendant executable image names (image basenames ONLY; never command lines).
     pub fn descendant_images(&self) -> &[String] {
         &self.descendant_images
+    }
+
+    /// Agent CLIs found running under this session (`"agy"`, `"codex"`, `"claude"`), without the
+    /// session's own kind. Image names only; never command lines.
+    pub fn delegates(&self) -> &[String] {
+        &self.delegates
     }
 
     pub fn is_alive(&self) -> bool {
@@ -912,6 +921,7 @@ impl SessionManager {
                 temp_mcp_file: None,
                 selected_mcps: Vec::new(),
                 descendant_images: Vec::new(),
+                delegates: Vec::new(),
                 launch_notice: Some("Çalışma klasörü bulunamadı".into()),
             });
             return SpawnOutcome::NotFound {
@@ -980,6 +990,7 @@ impl SessionManager {
                         temp_mcp_file: None,
                         selected_mcps: Vec::new(),
                         descendant_images: Vec::new(),
+                        delegates: Vec::new(),
                         launch_notice: Some(msg.clone()),
                     });
                     return SpawnOutcome::NotFound {
@@ -1031,6 +1042,7 @@ impl SessionManager {
                     temp_mcp_file: None,
                     selected_mcps: Vec::new(),
                     descendant_images: Vec::new(),
+                    delegates: Vec::new(),
                     launch_notice: Some(msg.clone()),
                 });
                 SpawnOutcome::NotFound {
@@ -1086,6 +1098,7 @@ impl SessionManager {
                 temp_mcp_file: None,
                 selected_mcps: Vec::new(),
                 descendant_images: Vec::new(),
+                delegates: Vec::new(),
                 launch_notice: None,
             });
             return Ok(SpawnOutcome::NotFound {
@@ -1263,6 +1276,7 @@ impl SessionManager {
             temp_mcp_file,
             selected_mcps,
             descendant_images: Vec::new(),
+            delegates: Vec::new(),
             launch_notice,
         });
         Ok(id)
@@ -1313,6 +1327,7 @@ impl SessionManager {
                 s.info.ram_bytes = None;
                 s.live_pid = None;
                 s.descendant_images.clear();
+                s.delegates.clear();
                 s.cleanup_temp_files();
                 changed = true;
             }
@@ -1332,6 +1347,19 @@ impl SessionManager {
         id: SessionId,
         config: TerminalConfig,
         selected_mcps: Option<Vec<String>>,
+    ) -> Result<Option<String>, String> {
+        self.restart_session_keeping_conversation(id, config, selected_mcps, true)
+    }
+
+    /// Like [`Self::restart_with_continue`]; with `continue_conversation == false` the agent starts
+    /// a fresh conversation (a session that never had one must not pick up the folder's newest
+    /// conversation, which belongs to another session).
+    pub fn restart_session_keeping_conversation(
+        &mut self,
+        id: SessionId,
+        config: TerminalConfig,
+        selected_mcps: Option<Vec<String>>,
+        continue_conversation: bool,
     ) -> Result<Option<String>, String> {
         let _ = self.poll();
         let wake = self.wake.clone();
@@ -1385,7 +1413,7 @@ impl SessionManager {
                     &s.info.id.as_ui_id(),
                     &s.command.cwd,
                     &base_args,
-                    true,
+                    continue_conversation,
                     resume_id.as_deref(),
                     &next_mcps,
                     claude_status_enabled,
@@ -1398,7 +1426,11 @@ impl SessionManager {
                 )
             } else {
                 (
-                    append_agent_continue_args(s.info.agent, &base_args),
+                    if continue_conversation {
+                        append_agent_continue_args(s.info.agent, &base_args)
+                    } else {
+                        base_args.clone()
+                    },
                     None,
                     None,
                     None,
@@ -1409,6 +1441,7 @@ impl SessionManager {
         s.terminal = None;
         s.live_pid = None;
         s.descendant_images.clear();
+        s.delegates.clear();
         s.cleanup_temp_files();
 
         let terminal = spawn_term_session(
@@ -1658,7 +1691,7 @@ impl SessionManager {
                 self.sessions
                     .iter()
                     .find(|s| s.info.id == id)
-                    .is_some_and(|s| !s.selected_mcps.is_empty())
+                    .is_some_and(|s| s.info.agent != AgentKind::Shell || !s.selected_mcps.is_empty())
             })
             .chain(std::iter::once(false))
             .collect();
@@ -1681,6 +1714,13 @@ impl SessionManager {
                 s.info.ram_bytes = next_ram;
                 changed = true;
             }
+            let next_delegates = delegated_agents(s.info.agent, &next_imgs);
+            if s.delegates != next_delegates {
+                s.delegates = next_delegates;
+                changed = true;
+            }
+            // MCP matching reads the full image list; keep it only for sessions that selected MCPs.
+            let next_imgs = if s.selected_mcps.is_empty() { Vec::new() } else { next_imgs };
             if s.descendant_images != next_imgs {
                 s.descendant_images = next_imgs;
                 changed = true;
@@ -1704,6 +1744,7 @@ impl SessionManager {
             s.live_pid = None;
             s.info.ram_bytes = None;
             s.descendant_images.clear();
+            s.delegates.clear();
             s.cleanup_temp_files();
         }
     }
@@ -1943,6 +1984,35 @@ fn candidate_image_stems(hint: &ade_state::McpRuntimeHint) -> Vec<String> {
         "deno" => vec!["deno".into()],
         other => vec![other.to_owned()],
     }
+}
+
+/// Agent CLIs among a session's descendant process images, other than the session's own kind.
+/// A Claude session that runs `agy` or `codex` through its shell shows up here as a delegate.
+pub fn delegated_agents(own: AgentKind, images: &[String]) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for image in images {
+        let stem = normalize_exe_stem(image);
+        let kind = if stem == "agy" {
+            "agy"
+        } else if stem == "codex" || stem.starts_with("codex-") {
+            "codex"
+        } else if stem == "claude" {
+            "claude"
+        } else {
+            continue;
+        };
+        let own_kind = match own {
+            AgentKind::Claude => "claude",
+            AgentKind::Codex => "codex",
+            AgentKind::Agy => "agy",
+            AgentKind::Shell => "",
+        };
+        if kind != own_kind && !found.iter().any(|k| k == kind) {
+            found.push(kind.to_owned());
+        }
+    }
+    found.sort();
+    found
 }
 
 /// Match selected MCP servers against a session's ToolHelp32 descendant executable image names.
@@ -2309,6 +2379,19 @@ pub const RAM_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn delegated_agents_lists_other_agent_clis_once_and_never_the_sessions_own() {
+        let imgs = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let tree = imgs(&["agy.exe", "agy.exe", "node.exe", "conhost.exe", "codex-x86_64-pc-windows-msvc.exe"]);
+        assert_eq!(delegated_agents(AgentKind::Claude, &tree), vec!["agy", "codex"]);
+        assert_eq!(delegated_agents(AgentKind::Codex, &tree), vec!["agy"]);
+        // A plain Codex session that hands a task to Claude shows Claude as its child.
+        assert_eq!(delegated_agents(AgentKind::Codex, &imgs(&["claude.exe", "node.exe", "codex.exe"])), vec!["claude"]);
+        assert_eq!(delegated_agents(AgentKind::Agy, &imgs(&["agy.exe"])), Vec::<String>::new());
+        assert!(delegated_agents(AgentKind::Claude, &imgs(&["claude.exe", "cmd.exe"])).is_empty());
+        assert_eq!(delegated_agents(AgentKind::Shell, &imgs(&["Claude.EXE"])), vec!["claude"]);
+    }
+
     #[test]
     fn only_claude_scrollback_is_capped() {
         assert_eq!(scrollback_limit(AgentKind::Claude, 10_000), CLAUDE_SCROLLBACK_LINES);

@@ -1844,6 +1844,33 @@ impl ApplicationHandler<Wake> for App {
                     return;
                 }
                 let hits = ade_ui::hit_regions(&l, &self.model.ui);
+                if self.model.is_tab_pressed() {
+                    // Dragging a tab: swap it with a neighbour once the pointer passes that
+                    // neighbour's middle, so wide and narrow tabs cannot flip back and forth.
+                    if let Some(from) = self.model.dragged_tab_index() {
+                        let count = self.model.ui.open_tabs.len();
+                        let over = (0..count).find(|&j| {
+                            j != from
+                                && hits
+                                    .rect_of(&ade_ui::HitTarget::Tab(j))
+                                    .is_some_and(|r| {
+                                        let mid = r.x + r.w / 2.0;
+                                        if j > from {
+                                            logical.0 >= mid && logical.0 <= r.x + r.w
+                                        } else {
+                                            logical.0 <= mid && logical.0 >= r.x
+                                        }
+                                    })
+                        });
+                        let _ = self.dispatch(
+                            AppEvent::TabDragMove {
+                                over: over.unwrap_or(from),
+                                pointer_x: logical.0,
+                            },
+                            el,
+                        );
+                    }
+                }
                 let hit_target = hits.at(logical.0, logical.1);
                 let hit_rect = hit_target.as_ref().and_then(|t| hits.rect_of(t));
                 let _ = self.dispatch(
@@ -1950,6 +1977,7 @@ impl ApplicationHandler<Wake> for App {
                     let cell = self.model.mouse_cell;
                     let _ = self.dispatch(AppEvent::TerminalLeftPress { cell }, el);
                 } else {
+                    let _ = self.dispatch(AppEvent::TabDragEnd, el);
                     let _ = self.dispatch(
                         AppEvent::PointerPress {
                             target: None,

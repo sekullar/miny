@@ -101,7 +101,20 @@ pub fn analyze(raw: &str) -> ClaudeScreen {
     }
 
     // Live working line / finished summary: the last meaningful line before the prompt box.
-    for line in &tail {
+    // The /buddy pet and update notices draw right-aligned text between the spinner and the
+    // prompt box, so look a little deeper and ignore anything pushed to the right edge.
+    let scan: Vec<&str> = lines
+        .iter()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(24)
+        .copied()
+        .collect();
+    for full in &scan {
+        if is_right_aligned_decoration(full) {
+            continue;
+        }
+        let line = left_column(full);
         // Walking from the bottom: skip the prompt box and footer, then inspect one content line.
         if is_prompt_chrome(line) {
             continue;
@@ -119,6 +132,16 @@ pub fn analyze(raw: &str) -> ClaudeScreen {
         break;
     }
     screen
+}
+
+/// Text Claude pins to the right edge (pet speech bubbles, pet art, update notices).
+fn is_right_aligned_decoration(line: &str) -> bool {
+    line.len() - line.trim_start().len() >= 30
+}
+
+/// The left-hand column of a line: drops a pet drawn after a wide gap on the same row.
+fn left_column(line: &str) -> &str {
+    line.trim_start().split("   ").next().unwrap_or(line)
 }
 
 /// Rules, the `❯` / `>` prompt line, the mode footer and similar bottom chrome.
@@ -304,6 +327,30 @@ mod tests {
         assert_eq!(w.tokens.as_deref(), Some("1.2k"));
         let dots = analyze(&screen("✽ Moseying... (2s)"));
         assert_eq!(dots.working.expect("dots").verb, "Moseying");
+    }
+
+    #[test]
+    fn the_spinner_is_found_with_a_buddy_pet_and_an_update_notice_around_the_prompt() {
+        let pad = " ".repeat(46);
+        let art = " ".repeat(108);
+        let frame = |spinner: &str| {
+            format!(
+                "{HEADER}\n❯ hello\n\n{spinner}\n{pad}Update available · run winget upgrade Anthropic.ClaudeCode     <(\")\n{RULE}   /)_(\\ .--.\n❯{}( ✻.✻ )(_ )\n{RULE}   `(\")´  ) )\n{art}(_)(_)__/\n  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ← 2 agents{}Fridge\n",
+                " ".repeat(100),
+                " ".repeat(40),
+            )
+        };
+        let s = analyze(&frame("✶ Wibbling…"));
+        assert_eq!(s.working.expect("working").verb, "Wibbling");
+        let s = analyze(&frame("* Wibbling… (Design deep pass… 2/3 · 1s · ↓ 4 tokens)"));
+        let w = s.working.expect("working with detail");
+        assert_eq!(w.elapsed.as_deref(), Some("1s"));
+        assert_eq!(w.tokens.as_deref(), Some("4"));
+        let s = analyze(&frame("✻ Cogitated for 1s · done 14:44"));
+        assert!(s.working.is_none());
+        assert_eq!(s.finished.as_deref(), Some("1 sn sürdü"));
+        // Old prose above the prompt must still not count.
+        assert!(analyze(&frame("sonra cevap geldi")).working.is_none());
     }
 
     #[test]

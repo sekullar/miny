@@ -224,6 +224,13 @@ pub enum AppEvent {
     ScrollbarDrag {
         pointer_y: f32,
     },
+    /// Pointer crossed the middle of tab `over` while a tab is being dragged.
+    TabDragMove {
+        over: usize,
+        pointer_x: f32,
+    },
+    /// Left button released: ends a tab drag.
+    TabDragEnd,
     #[allow(dead_code)]
     TerminalWheel {
         delta: i32,
@@ -295,6 +302,17 @@ pub const MINISTUR_SCROLL_SPRING_SPEC: SpringSpec =
 struct ScrollbarDragState {
     grab_offset_y: f32,
 }
+
+/// A tab held down with the left button; becomes a reorder once the pointer moves.
+#[derive(Clone, Debug)]
+struct TabDragState {
+    ui_id: String,
+    press_x: f32,
+    active: bool,
+}
+
+/// Pointer travel (logical px) before a tab press turns into a drag.
+const TAB_DRAG_THRESHOLD: f32 = 5.0;
 
 /// Pure view/render state associated with one `SessionId` owned by `SessionManager`.
 #[derive(Clone, Debug)]
@@ -581,6 +599,26 @@ impl ade_remote::Backend for RemoteBridge<'_> {
 }
 
 /// What remote devices see of the sessions. Plain shells are not exposed.
+/// Sidebar row for an agent CLI running under a session (`agy`, `codex`, `claude`).
+fn delegate_child_row(kind: &str) -> Option<ade_ui::sample::ChildSessionItem> {
+    use ade_ui::sample::{ChildSessionItem, ContextRing, Provider, SubtextTone};
+    let (title, provider) = match kind {
+        "agy" => ("agy", Provider::Agy),
+        "codex" => ("Codex", Provider::Codex),
+        "claude" => ("Claude", Provider::Claude),
+        _ => return None,
+    };
+    Some(ChildSessionItem {
+        title: title.into(),
+        sub: "Görev çalışıyor".into(),
+        provider,
+        context: ContextRing::Unknown,
+        running: true,
+        error: false,
+        sub_tone: SubtextTone::Normal,
+    })
+}
+
 fn remote_session_info(entry: &SessionEntry) -> Option<ade_remote::SessionInfo> {
     let agent = match entry.agent {
         AgentKind::Claude => ade_remote::Agent::Claude,
@@ -842,6 +880,9 @@ pub struct AppModel {
     last_content_rect: ade_core::Rect,
     /// Active scrollbar thumb drag state (Code or Ministür).
     scrollbar_drag: Option<ScrollbarDragState>,
+    tab_drag: Option<TabDragState>,
+    /// User-chosen tab order (UI ids). New tabs append; closed tabs drop out.
+    tab_order: Vec<String>,
     /// Selection edge auto-scroll speed (lines/sec) while dragging pointer past viewport edge.
     selection_edge_speed: f32,
     /// Fractional line accumulator for selection edge auto-scroll.
@@ -975,6 +1016,8 @@ impl AppModel {
             ministur_last_total_h: HashMap::new(),
             last_content_rect: ade_core::Rect::new(280.0, 100.0, 960.0, 620.0),
             scrollbar_drag: None,
+            tab_drag: None,
+            tab_order: Vec::new(),
             selection_edge_speed: 0.0,
             selection_edge_accum: 0.0,
             mascot_walker: MascotWalker::new(),
@@ -1536,6 +1579,21 @@ impl AppModel {
             .or_else(|| self.manager.resume_id(session.info.id).map(str::to_owned))
     }
 
+    /// Claude Code can move a conversation to a new transcript (a new session id) when it compacts
+    /// it. If the stored id is such an old link, resume the newest one so no history is missing.
+    fn current_claude_resume_id(agent: ProcessAgent, cwd: &str, resume_id: Option<String>) -> Option<String> {
+        if agent != ProcessAgent::Claude || std::env::var_os("MINY_NO_TRANSCRIPT").is_some() {
+            return resume_id;
+        }
+        let Some(stored) = resume_id.as_deref().filter(|r| ade_sessions::is_valid_resume_id(r)) else {
+            return resume_id;
+        };
+        let moved = ade_transcript::claude_home().and_then(|home| {
+            ade_transcript::follow_compaction(&home, &ade_transcript::ClaudeSessionRef::new(stored, Some(cwd.to_owned())))
+        });
+        moved.filter(|id| ade_sessions::is_valid_resume_id(id)).or(resume_id)
+    }
+
     fn remember_all_sessions(&mut self) {
         let sessions: Vec<_> = self
             .manager
@@ -1629,7 +1687,7 @@ impl AppModel {
                 cwd,
                 saved.title.clone(),
                 saved.tab_open,
-                saved.resume_id.clone(),
+                Self::current_claude_resume_id(agent, &saved.cwd, saved.resume_id.clone()),
                 config,
             ) {
                 SpawnOutcome::Started(id) => {
@@ -2272,9 +2330,18 @@ impl AppModel {
         if let Some(cid) = fresh {
             self.manager.set_resume_id(id, Some(cid));
         }
+        // A Claude session that has no conversation yet (nothing typed) has nothing to continue:
+        // `--continue` would open the newest conversation of the folder, which is another session's.
+        let is_claude = self
+            .manager
+            .session(id)
+            .is_some_and(|s| s.info.agent == ProcessAgent::Claude);
+        let continue_conversation = !is_claude
+            || std::env::var_os("MINY_NO_TRANSCRIPT").is_some()
+            || self.manager.resume_id(id).is_some();
         let notice = self
             .manager
-            .restart_with_continue(id, config, selected_mcps)?;
+            .restart_session_keeping_conversation(id, config, selected_mcps, continue_conversation)?;
         let view = self
             .views
             .entry(id)
@@ -3426,6 +3493,12 @@ impl AppModel {
             entry.status = to_ui_status(&s.info.state);
             entry.unread = s.info.unread;
             entry.ram_bytes = s.info.ram_bytes;
+            // Another agent started from inside this session (e.g. Claude running `agy`).
+            entry.children = s
+                .delegates()
+                .iter()
+                .filter_map(|kind| delegate_child_row(kind))
+                .collect();
 
             match s.info.agent {
                 ProcessAgent::Claude => {
@@ -3551,7 +3624,22 @@ impl AppModel {
             self.request_finish_sound(sound_now);
         }
         self.ui.sessions = entries;
-        self.ui.open_tabs = open_tabs;
+        self.tab_order.retain(|id| open_tabs.contains(id));
+        for (i, id) in open_tabs.iter().enumerate() {
+            if self.tab_order.contains(id) {
+                continue;
+            }
+            // A tab that (re)appears goes just before the next tab the session list knows,
+            // so a restarted or reopened session keeps its place; brand-new ones land last.
+            let next = open_tabs[i + 1..]
+                .iter()
+                .find_map(|later| self.tab_order.iter().position(|t| t == later));
+            match next {
+                Some(at) => self.tab_order.insert(at, id.clone()),
+                None => self.tab_order.push(id.clone()),
+            }
+        }
+        self.ui.open_tabs = self.tab_order.clone();
         self.ui.active_session = self.active_session.map(SessionId::as_ui_id);
         self.ui.view_mode = to_ui_view_mode(self.settings.view_mode);
         self.ui.color_theme = to_ui_color_theme(self.settings.theme);
@@ -4501,6 +4589,15 @@ impl AppModel {
                 edge_lines_per_sec,
             } => self.handle_terminal_drag(cell, edge_lines_per_sec),
             AppEvent::ScrollbarDrag { pointer_y } => self.handle_scrollbar_drag(pointer_y),
+            AppEvent::TabDragMove { over, pointer_x } => self.handle_tab_drag_move(over, pointer_x),
+            AppEvent::TabDragEnd => {
+                let was_reordering = self.tab_drag.take().is_some_and(|d| d.active);
+                Effects::damage(if was_reordering {
+                    DamageKind::Chrome
+                } else {
+                    DamageKind::None
+                })
+            }
             AppEvent::TerminalWheel { delta, cell } => {
                 let mult = self.settings.scroll_speed_multiplier();
                 self.handle_smooth_wheel(
@@ -4697,6 +4794,42 @@ impl AppModel {
 
     pub fn is_scrollbar_dragging(&self) -> bool {
         self.scrollbar_drag.is_some()
+    }
+
+    /// True while a tab is held down (it may or may not have started moving yet).
+    pub fn is_tab_pressed(&self) -> bool {
+        self.tab_drag.is_some()
+    }
+
+    /// Index in `ui.open_tabs` of the held tab, if any.
+    pub fn dragged_tab_index(&self) -> Option<usize> {
+        let drag = self.tab_drag.as_ref()?;
+        self.ui.open_tabs.iter().position(|id| *id == drag.ui_id)
+    }
+
+    fn handle_tab_drag_move(&mut self, over: usize, pointer_x: f32) -> Effects {
+        let Some(drag) = self.tab_drag.as_mut() else {
+            return Effects::damage(DamageKind::None);
+        };
+        if !drag.active {
+            if (pointer_x - drag.press_x).abs() < TAB_DRAG_THRESHOLD {
+                return Effects::damage(DamageKind::None);
+            }
+            drag.active = true;
+        }
+        let ui_id = drag.ui_id.clone();
+        let Some(from) = self.ui.open_tabs.iter().position(|id| *id == ui_id) else {
+            self.tab_drag = None;
+            return Effects::damage(DamageKind::None);
+        };
+        if over >= self.ui.open_tabs.len() || over == from {
+            return Effects::damage(DamageKind::None);
+        }
+        let moved = self.ui.open_tabs.remove(from);
+        self.ui.open_tabs.insert(over, moved);
+        self.tab_order = self.ui.open_tabs.clone();
+        self.mark_state_dirty();
+        Effects::damage(DamageKind::Chrome)
     }
 
     pub fn is_scroll_animating(&self) -> bool {
@@ -5448,7 +5581,7 @@ impl AppModel {
                         PathBuf::from(&saved.cwd),
                         saved.title,
                         true,
-                        saved.resume_id.clone(),
+                        Self::current_claude_resume_id(agent, &saved.cwd, saved.resume_id.clone()),
                         config,
                     ) {
                         SpawnOutcome::Started(id) => {
@@ -5578,6 +5711,11 @@ impl AppModel {
                 if let Some(id_str) = self.ui.open_tabs.get(i).cloned()
                     && let Some(id) = SessionId::parse_ui_id(&id_str)
                 {
+                    self.tab_drag = Some(TabDragState {
+                        ui_id: id_str.clone(),
+                        press_x: pointer_logical.0,
+                        active: false,
+                    });
                     self.select_session(id);
                 }
                 Effects::damage(DamageKind::Chrome)
@@ -8493,6 +8631,125 @@ mod tests {
         model.manager.terminate_all();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn an_agent_started_inside_a_session_appears_as_a_child_row_and_leaves_with_it() {
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("miny-delegate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_agy = dir.join("agy.exe");
+        std::fs::copy(r"C:\Windows\System32\PING.EXE", &fake_agy).expect("copy ping as agy.exe");
+        let mut model = AppModel::new(Arc::new(|| {}));
+        model.reduce(AppEvent::SpawnCustom {
+            agent: ProcessAgent::Codex,
+            cwd: dir.clone(),
+            program: "cmd.exe".into(),
+            args: vec!["/C".into(), format!("{} -n 12 127.0.0.1 >NUL", fake_agy.display())],
+        });
+        let id = model.active_session.expect("session");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut titles: Vec<String> = Vec::new();
+        while Instant::now() < deadline {
+            model.manager.sample_ram();
+            model.sync_ui();
+            titles = model
+                .ui
+                .session_by_id(&id.as_ui_id())
+                .map(|e| e.children.iter().map(|c| c.title.clone()).collect())
+                .unwrap_or_default();
+            if !titles.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert_eq!(titles, vec!["agy".to_owned()], "the delegated agent shows as a child row");
+        model.manager.terminate_all();
+        model.manager.sample_ram();
+        model.sync_ui();
+        assert!(model.ui.session_by_id(&id.as_ui_id()).is_none_or(|e| e.children.is_empty()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restarting_a_claude_session_without_a_conversation_does_not_continue_another_one() {
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("miny-model-fresh-{}-{nanos}", std::process::id()));
+        let tmp_dir = dir.join("tmp");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let fake_claude = dir.join("fake_claude.cmd");
+        let fake_helper = dir.join("miny-status.exe");
+        std::fs::write(&fake_claude, "@echo off\r\nping -n 20 127.0.0.1 >NUL\r\n").unwrap();
+        std::fs::write(&fake_helper, b"fake").unwrap();
+        let _tmp_env = ModelEnvGuard::set("MINY_SETTINGS_TMP_DIR", tmp_dir.as_os_str());
+        let _mcp_tmp = ModelEnvGuard::set("MINY_MCP_TMP_DIR", tmp_dir.as_os_str());
+        let _helper_env = ModelEnvGuard::set("MINY_STATUS_BIN", fake_helper.as_os_str());
+        let _claude_env = ModelEnvGuard::set("MINY_CLAUDE_BIN", fake_claude.as_os_str());
+        let mut model = AppModel::new(Arc::new(|| {}));
+        model.reduce(AppEvent::SpawnInitial { agent: ProcessAgent::Claude, cwd: dir.clone(), shell: None });
+        let id = model.active_session.unwrap();
+
+        // Nothing was typed, so there is no conversation: a restart (MCP save, RAM banner) is fresh.
+        model.restart_session_with_continue(id, Some(vec!["filesystem".into()])).expect("restart");
+        let args = model.manager.session(id).unwrap().command_args().to_vec();
+        assert!(!args.iter().any(|a| a == "--continue" || a == "--resume"), "{args:?}");
+
+        // A known conversation is resumed by id.
+        let cid = "0e954c00-aaaa-4bbb-8ccc-123456789abc";
+        model.manager.set_resume_id(id, Some(cid.into()));
+        model.restart_session_with_continue(id, None).expect("restart");
+        let args = model.manager.session(id).unwrap().command_args().to_vec();
+        assert!(args.windows(2).any(|w| w[0] == "--resume" && w[1] == cid), "{args:?}");
+        model.manager.terminate_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dragging_a_tab_reorders_it_and_a_plain_click_does_not() {
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut model = AppModel::new(Arc::new(|| {}));
+        let a = spawn_long_session(&mut model);
+        let b = spawn_long_session(&mut model);
+        let c = spawn_long_session(&mut model);
+        let order = |m: &AppModel| m.ui.open_tabs.clone();
+        let (ia, ib, ic) = (a.as_ui_id(), b.as_ui_id(), c.as_ui_id());
+        assert_eq!(order(&model), vec![ia.clone(), ib.clone(), ic.clone()]);
+
+        // A click that barely moves must not reorder anything.
+        model.reduce(AppEvent::Hit {
+            target: HitTarget::Tab(2),
+            pointer_logical: (300.0, 10.0),
+        });
+        assert!(model.is_tab_pressed());
+        model.reduce(AppEvent::TabDragMove { over: 1, pointer_x: 302.0 });
+        model.reduce(AppEvent::TabDragEnd);
+        assert_eq!(order(&model), vec![ia.clone(), ib.clone(), ic.clone()]);
+        assert!(!model.is_tab_pressed());
+
+        // Dragging the last tab to the front moves it there, and it stays after a resync.
+        model.reduce(AppEvent::Hit {
+            target: HitTarget::Tab(2),
+            pointer_logical: (300.0, 10.0),
+        });
+        model.reduce(AppEvent::TabDragMove { over: 1, pointer_x: 200.0 });
+        model.reduce(AppEvent::TabDragMove { over: 0, pointer_x: 100.0 });
+        model.reduce(AppEvent::TabDragEnd);
+        assert_eq!(order(&model), vec![ic.clone(), ia.clone(), ib.clone()]);
+        model.sync_ui();
+        assert_eq!(order(&model), vec![ic.clone(), ia.clone(), ib.clone()]);
+
+        // Closing a tab keeps the others in the order the user chose.
+        model.reduce(AppEvent::Hit {
+            target: HitTarget::TabClose(1),
+            pointer_logical: (0.0, 0.0),
+        });
+        model.sync_ui();
+        assert_eq!(order(&model), vec![ic, ib]);
+        model.manager.terminate_all();
+    }
+
     #[test]
     fn closing_all_tabs_clears_active_session_and_blocks_keyboard_to_closed_pty() {
         let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -9264,6 +9521,8 @@ mod tests {
         let _helper_env = ModelEnvGuard::set("MINY_STATUS_BIN", fake_helper.as_os_str());
         let _cfg_env = ModelEnvGuard::set("MINY_CLAUDE_CONFIG_PATH", claude_cfg.as_os_str());
         let _claude_env = ModelEnvGuard::set("MINY_CLAUDE_BIN", fake_claude.as_os_str());
+        // These tests exercise the `--continue` restart path itself (no transcript is available).
+        let _no_transcript = ModelEnvGuard::set("MINY_NO_TRANSCRIPT", std::ffi::OsStr::new("1"));
 
         let mut model = AppModel::new(Arc::new(|| {}));
         model.set_mcp_config_path_for_test(Some(claude_cfg.clone()));
@@ -9467,6 +9726,8 @@ mod tests {
     #[cfg(windows)]
     fn ram_warning_banner_threshold_dismiss_25pct_retrigger_and_continue_restart() {
         let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // This test exercises the `--continue` restart path itself (no transcript is available).
+        let _no_transcript = ModelEnvGuard::set("MINY_NO_TRANSCRIPT", std::ffi::OsStr::new("1"));
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -9812,6 +10073,10 @@ mod tests {
         let _mcp_tmp = ModelEnvGuard::set("MINY_MCP_TMP_DIR", tmp_dir.as_os_str());
         let _helper_env = ModelEnvGuard::set("MINY_STATUS_BIN", fake_helper.as_os_str());
         let _claude_env = ModelEnvGuard::set("MINY_CLAUDE_BIN", fake_claude.as_os_str());
+        // These tests exercise the `--continue` restart path itself (no transcript is available).
+        let _no_transcript = ModelEnvGuard::set("MINY_NO_TRANSCRIPT", std::ffi::OsStr::new("1"));
+        // These tests exercise the `--continue` restart path itself (no transcript is available).
+        let _no_transcript = ModelEnvGuard::set("MINY_NO_TRANSCRIPT", std::ffi::OsStr::new("1"));
 
         let mut model = AppModel::new(Arc::new(|| {}));
         model.reduce(AppEvent::SpawnInitial {

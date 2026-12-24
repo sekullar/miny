@@ -98,7 +98,7 @@ pub fn blocks_from_items(items: &VecDeque<Item>, expanded: &HashSet<usize>) -> V
                     }
                     continue;
                 }
-                if matches!(name.as_str(), "Edit" | "MultiEdit" | "Write")
+                if matches!(name.as_str(), "Edit" | "MultiEdit")
                     && let Some(diff) = diff_block(info)
                 {
                     blocks.push(diff);
@@ -175,6 +175,8 @@ fn tool_row(
         "WebFetch" => (ToolIconKind::FileRead, "Sayfa okudu".into()),
         "Task" | "Agent" => (ToolIconKind::Search, "Alt ajan".into()),
         "NotebookEdit" => (ToolIconKind::Edit, "Düzenledi".into()),
+        "Write" => (ToolIconKind::Edit, "Dosya yazdı".into()),
+        _ if mcp_parts(name).is_some() => (ToolIconKind::Search, "MCP".into()),
         "TodoWrite" => return None,
         other => (ToolIconKind::Search, other.to_owned()),
     };
@@ -185,12 +187,23 @@ fn tool_row(
             .clone()
             .filter(|d| !d.trim().is_empty())
             .unwrap_or_else(|| short(info.target.lines().next().unwrap_or(""), 90)),
-        "Read" | "NotebookRead" | "NotebookEdit" | "LS" => short_path(&info.target),
+        "Read" | "NotebookRead" | "NotebookEdit" | "LS" | "Write" => short_path(&info.target),
+        _ if mcp_parts(name).is_some() => {
+            let (server, tool) = mcp_parts(name).unwrap_or(("", ""));
+            format!("{server} · {tool}")
+        }
         _ if !info.target.is_empty() => short(&info.target, 90),
         _ => info.description.clone().unwrap_or_default(),
     };
     let summary = match result {
-        Some(r) if r.is_error => "hata".to_owned(),
+        Some(r) if r.is_error => match r.preview.lines().find(|l| !l.trim().is_empty()) {
+            Some(first) => format!("hata · {}", short(first, 60)),
+            None => "hata".to_owned(),
+        },
+        Some(_) if name == "Write" => match info.new_text.as_deref() {
+            Some(t) if !t.ends_with('…') => format!("{} satır yazıldı", t.lines().count()),
+            _ => "yazıldı".to_owned(),
+        },
         Some(r) if name == "Read" && r.lines > 0 => format!("{} satır okundu", r.lines),
         Some(r) if matches!(name, "Grep" | "Glob") && r.lines > 0 => {
             format!("{} sonuç", r.lines)
@@ -217,6 +230,13 @@ fn tool_row(
         detail,
         expanded: expanded.contains(&(seq as usize)),
     })
+}
+
+/// `mcp__server__tool` -> `("server", "tool")`.
+fn mcp_parts(name: &str) -> Option<(&str, &str)> {
+    let rest = name.strip_prefix("mcp__")?;
+    let (server, tool) = rest.split_once("__")?;
+    (!server.is_empty() && !tool.is_empty()).then_some((server, tool))
 }
 
 /// Last three path components only (`…/proj/src/main.rs`), with `/` separators.
@@ -532,6 +552,29 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn mcp_calls_are_named_and_new_files_are_one_row_not_a_diff() {
+        let it = items(&[
+            r#"{"type":"user","message":{"content":"go"}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"m1","name":"mcp__chrome-devtools__evaluate_script","input":{}},{"type":"tool_use","id":"w1","name":"Write","input":{"file_path":"C:/p/plan.md","content":"a\nb\nc"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"m1","is_error":true,"content":"Page closed\nmore"},{"type":"tool_result","tool_use_id":"w1","content":"ok"}]}}"#,
+        ]);
+        let blocks = blocks_from_items(&it, &HashSet::new());
+        assert!(!blocks.iter().any(|b| matches!(b, MinisturBlock::EditWithDiff { .. })));
+        let rows = blocks
+            .iter()
+            .find_map(|b| match b {
+                MinisturBlock::ToolGroup(r) => Some(r),
+                _ => None,
+            })
+            .expect("group");
+        assert_eq!(rows[0].verb, "MCP");
+        assert_eq!(rows[0].target, "chrome-devtools · evaluate_script");
+        assert_eq!(rows[0].summary, "hata · Page closed");
+        assert_eq!(rows[1].verb, "Dosya yazdı");
+        assert_eq!(rows[1].summary, "3 satır yazıldı");
     }
 
     #[test]
