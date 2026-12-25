@@ -619,6 +619,30 @@ fn delegate_child_row(kind: &str) -> Option<ade_ui::sample::ChildSessionItem> {
     })
 }
 
+/// Sidebar row for a sub-agent running inside a Claude session (`Opus · Review the fixes`).
+fn subagent_child_row(agent: &ade_transcript::PendingAgent) -> ade_ui::sample::ChildSessionItem {
+    use ade_ui::sample::{ChildSessionItem, ContextRing, Provider, SubtextTone};
+    let title = match agent.model.as_deref() {
+        Some(m) if !m.is_empty() => {
+            let mut chars = m.chars();
+            chars
+                .next()
+                .map(|c| c.to_uppercase().collect::<String>() + chars.as_str())
+                .unwrap_or_default()
+        }
+        _ => "Alt ajan".to_owned(),
+    };
+    ChildSessionItem {
+        title,
+        sub: if agent.description.is_empty() { "Görev çalışıyor".into() } else { agent.description.clone() },
+        provider: Provider::Claude,
+        context: ContextRing::Unknown,
+        running: true,
+        error: false,
+        sub_tone: SubtextTone::Normal,
+    }
+}
+
 fn remote_session_info(entry: &SessionEntry) -> Option<ade_remote::SessionInfo> {
     let agent = match entry.agent {
         AgentKind::Claude => ade_remote::Agent::Claude,
@@ -898,6 +922,8 @@ pub struct AppModel {
     session_activity: HashMap<SessionId, SessionActivity>,
     finish_watch: HashMap<SessionId, FinishWatch>,
     title_checks: HashMap<SessionId, TitleCheck>,
+    /// Sub-agents a Claude session started (in-process, so they have no process of their own).
+    claude_subagents: HashMap<SessionId, Vec<ade_transcript::PendingAgent>>,
     prev_session_status: HashMap<String, SessionStatus>,
     sound_request: bool,
     last_sound_at: Option<Instant>,
@@ -1029,6 +1055,7 @@ impl AppModel {
             session_activity: HashMap::new(),
             finish_watch: HashMap::new(),
             title_checks: HashMap::new(),
+            claude_subagents: HashMap::new(),
             prev_session_status: HashMap::new(),
             sound_request: false,
             last_sound_at: None,
@@ -1256,6 +1283,7 @@ impl AppModel {
             .map(|s| (s.info.id, s.root_pid()))
             .collect();
         self.title_checks.retain(|id, _| targets.iter().any(|(t, _)| t == id));
+        self.claude_subagents.retain(|id, _| targets.iter().any(|(t, _)| t == id));
         let mut changed = false;
         for (id, root_pid) in targets {
             let check = self.title_checks.entry(id).or_insert(TitleCheck {
@@ -1279,6 +1307,16 @@ impl AppModel {
             let Some(path) = check.path.clone() else {
                 continue;
             };
+            // Sub-agents still running (the `Agent` tool runs inside Claude, not as a process).
+            let agents = ade_transcript::pending_subagents(&path, 256 * 1024);
+            if self.claude_subagents.get(&id).map_or(!agents.is_empty(), |old| *old != agents) {
+                if agents.is_empty() {
+                    self.claude_subagents.remove(&id);
+                } else {
+                    self.claude_subagents.insert(id, agents);
+                }
+                changed = true;
+            }
             // Follow the conversation id (it changes when Claude forks a resumed conversation).
             let conversation = path
                 .file_stem()
@@ -3499,6 +3537,11 @@ impl AppModel {
                 .iter()
                 .filter_map(|kind| delegate_child_row(kind))
                 .collect();
+            if let Some(agents) = self.claude_subagents.get(&s.info.id) {
+                entry
+                    .children
+                    .extend(agents.iter().take(4).map(subagent_child_row));
+            }
 
             match s.info.agent {
                 ProcessAgent::Claude => {
@@ -8234,6 +8277,18 @@ mod tests {
             "Enter with a draft sends the message, it is not forwarded as a bare key"
         );
         model.manager.clear();
+    }
+
+    #[test]
+    fn running_claude_subagents_become_named_child_rows() {
+        let row = subagent_child_row(&ade_transcript::PendingAgent {
+            model: Some("opus".into()),
+            description: "Review client fixes".into(),
+        });
+        assert_eq!((row.title.as_str(), row.sub.as_str()), ("Opus", "Review client fixes"));
+        assert!(row.running);
+        let plain = subagent_child_row(&ade_transcript::PendingAgent { model: None, description: String::new() });
+        assert_eq!((plain.title.as_str(), plain.sub.as_str()), ("Alt ajan", "Görev çalışıyor"));
     }
 
     #[test]

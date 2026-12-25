@@ -168,6 +168,8 @@ pub fn find_claude_transcript(home: &Path, session: &ClaudeSessionRef) -> Option
 const DERIVED_HEAD_BYTES: usize = 16 * 1024;
 /// A conversation can be compacted several times; stop following after this many hops.
 const MAX_COMPACTION_HOPS: usize = 6;
+/// How long after a successor appears its parent may still be written and count as "left behind".
+const COMPACTION_SLACK: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Conversation ids a transcript was compacted from, read from the `derived-from` record near its
 /// start. Plain forks (a deliberate branch of the conversation) and resumes do not count: only a
@@ -214,6 +216,11 @@ pub fn follow_compaction(home: &Path, session: &ClaudeSessionRef) -> Option<Stri
     let mut moved = false;
     for _ in 0..MAX_COMPACTION_HOPS {
         let mut newest: Option<(std::time::SystemTime, String)> = None;
+        // A conversation that kept being written after its successor was created was resumed
+        // again (the user went back to it): it is a live branch, not a stale link.
+        let parent_modified = std::fs::metadata(dir.join(format!("{current}.jsonl")))
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
         for entry in std::fs::read_dir(&dir).ok()?.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
@@ -225,7 +232,12 @@ pub fn follow_compaction(home: &Path, session: &ClaudeSessionRef) -> Option<Stri
             if id == current || !is_safe_component(id) || !compacted_from(&path).contains(&current) {
                 continue;
             }
-            let modified = entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            let meta = entry.metadata();
+            let modified = meta.as_ref().ok().and_then(|m| m.modified().ok()).unwrap_or(std::time::UNIX_EPOCH);
+            let created = meta.as_ref().ok().and_then(|m| m.created().ok()).unwrap_or(modified);
+            if parent_modified > created + COMPACTION_SLACK {
+                continue;
+            }
             if newest.as_ref().is_none_or(|(t, _)| modified > *t) {
                 newest = Some((modified, id.to_owned()));
             }
@@ -771,6 +783,130 @@ impl TranscriptTail {
     }
 }
 
+/// A sub-agent Claude started (the `Agent` / `Task` tool) that has not reported back yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingAgent {
+    /// Model the sub-agent was asked to use (`opus`, `sonnet`, ...), when Claude named one.
+    pub model: Option<String>,
+    /// Short task description.
+    pub description: String,
+}
+
+/// Sub-agents that are still running, judged from the last `tail_bytes` of a transcript: an
+/// `Agent`/`Task` call without a result, or one that was launched in the background and has not
+/// sent its `<task-notification>` completion message yet. Only the call's model and description are
+/// kept.
+pub fn pending_subagents(path: &Path, tail_bytes: u64) -> Vec<PendingAgent> {
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return Vec::new();
+    };
+    let start = len.saturating_sub(tail_bytes);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    if file.take(tail_bytes).read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines = text.lines();
+    if start > 0 {
+        lines.next(); // starts mid-line
+    }
+    // tool_use id -> agent, in launch order; background agents are re-keyed by their agent id.
+    let mut pending: Vec<(String, PendingAgent)> = Vec::new();
+    for line in lines {
+        if line.len() > MAX_LINE_BYTES || !(line.contains("\"tool_use") || line.contains("task-notification")) {
+            continue;
+        }
+        let Ok(v) = parse(line) else { continue };
+        if obj_get(&v, "isSidechain").and_then(as_bool) == Some(true) {
+            continue;
+        }
+        let Some(content) = obj_get(&v, "message").and_then(|m| obj_get(m, "content")) else {
+            continue;
+        };
+        match obj_get(&v, "type").and_then(as_str) {
+            Some("assistant") => {
+                for b in as_array(content).unwrap_or(&[]) {
+                    if obj_get(b, "type").and_then(as_str) != Some("tool_use") {
+                        continue;
+                    }
+                    if !matches!(obj_get(b, "name").and_then(as_str), Some("Agent" | "Task")) {
+                        continue;
+                    }
+                    let id = obj_get(b, "id").and_then(as_str).unwrap_or("").to_owned();
+                    let input = obj_get(b, "input");
+                    let get = |k: &str| input.and_then(|i| obj_get(i, k)).and_then(as_str);
+                    let description = get("description")
+                        .or_else(|| get("prompt").map(first_line))
+                        .or_else(|| get("subagent_type"))
+                        .unwrap_or("")
+                        .to_owned();
+                    pending.push((
+                        id,
+                        PendingAgent {
+                            model: get("model").map(str::to_owned).filter(|m| !m.is_empty()),
+                            description: truncate(&description, 80),
+                        },
+                    ));
+                }
+            }
+            Some("user") => {
+                for b in as_array(content).unwrap_or(&[]) {
+                    match obj_get(b, "type").and_then(as_str) {
+                        Some("tool_result") => {
+                            let id = obj_get(b, "tool_use_id").and_then(as_str).unwrap_or("");
+                            let body = result_text(obj_get(b, "content"));
+                            if let Some(agent_id) = body
+                                .contains("Async agent launched")
+                                .then(|| body.split("agentId:").nth(1))
+                                .flatten()
+                                .and_then(|r| r.split_whitespace().next())
+                            {
+                                // Still running: wait for its completion message instead.
+                                if let Some(entry) = pending.iter_mut().find(|(k, _)| k == id) {
+                                    entry.0 = format!("agent:{agent_id}");
+                                }
+                            } else {
+                                pending.retain(|(k, _)| k != id);
+                            }
+                        }
+                        Some("text") => {
+                            let t = obj_get(b, "text").and_then(as_str).unwrap_or("");
+                            drop_notified(&mut pending, t);
+                        }
+                        _ => {}
+                    }
+                }
+                if let JsonValue::String(t) = content {
+                    drop_notified(&mut pending, t);
+                }
+            }
+            _ => {}
+        }
+    }
+    pending.into_iter().map(|(_, a)| a).collect()
+}
+
+/// A `<task-notification>` names the finished background task: `<task-id>...</task-id>`.
+fn drop_notified(pending: &mut Vec<(String, PendingAgent)>, text: &str) {
+    if !text.contains("<task-notification>") {
+        return;
+    }
+    if let Some(id) = text
+        .split("<task-id>")
+        .nth(1)
+        .and_then(|r| r.split("</task-id>").next())
+    {
+        let key = format!("agent:{}", id.trim());
+        pending.retain(|(k, _)| *k != key);
+    }
+}
+
 /// Bytes read from the end of a transcript when looking for the session title.
 const TITLE_TAIL_BYTES: u64 = 256 * 1024;
 const MAX_TITLE_CHARS: usize = 60;
@@ -935,6 +1071,36 @@ mod tests {
             parse_claude_line(&user(r#""look: <pasted_content id=\"x\">\nline one\n</pasted_content> ok""#)),
             vec![ItemKind::User("look: line one ok".into())]
         );
+    }
+
+    #[test]
+    fn running_subagents_are_found_until_they_report_back() {
+        let dir = std::env::temp_dir().join(format!("miny-sub-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.jsonl");
+        let call = |id: &str, model: &str, desc: &str| {
+            format!(r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"{id}","name":"Agent","input":{{"description":"{desc}","model":"{model}","prompt":"p"}}}}]}}}}"#)
+        };
+        let result = |id: &str, text: &str| {
+            format!(r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"{id}","content":"{text}"}}]}}}}"#)
+        };
+        let notify = r#"{"type":"user","message":{"content":"<task-notification>\n<task-id>abc123</task-id>\n<status>completed</status>\n</task-notification>"}}"#;
+        let lines = [
+            call("t1", "opus", "Review client fixes"),
+            result("t1", "done"),
+            call("t2", "opus", "Second review"),
+            call("t3", "sonnet", "Background scan"),
+            result("t3", "Async agent launched successfully.\\nagentId: abc123 (internal)"),
+        ];
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let found = pending_subagents(&path, 1 << 20);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].model.as_deref(), Some("opus"));
+        assert_eq!(found[0].description, "Second review");
+        assert_eq!(found[1].description, "Background scan");
+        std::fs::write(&path, lines.join("\n") + "\n" + notify + "\n" + &result("t2", "ok") + "\n").unwrap();
+        assert!(pending_subagents(&path, 1 << 20).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1113,6 +1279,16 @@ mod tests {
         assert_eq!(follow_compaction(&dir, &ClaudeSessionRef::new("cccc", None)), None);
         assert_eq!(follow_compaction(&dir, &ClaudeSessionRef::new("dddd", None)), None);
         assert_eq!(follow_compaction(&dir, &ClaudeSessionRef::new("missing", None)), None);
+        // aaaa was resumed and written again long after bbbb appeared: it is a live branch, so
+        // it must not be replaced by the older fork.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(project.join("aaaa.jsonl"))
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert_eq!(follow_compaction(&dir, &session), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
