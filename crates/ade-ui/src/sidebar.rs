@@ -46,7 +46,7 @@ const FEATURE_ROW_H: f32 = 34.0;
 /// Height of the Features block: one row per entry, or the single empty box.
 fn features_block_h(entries: usize) -> f32 {
     match entries {
-        0 => FEATURE_ROW_H,
+        0 => 0.0,
         n => n as f32 * FEATURE_ROW_H + (n - 1) as f32 * 4.0,
     }
 }
@@ -74,8 +74,8 @@ pub(crate) fn compute_sidebar_layout(rect: Rect, state: &UiState) -> SidebarLayo
 
     // 1. Logo row
     y += 28.0 + SIDEBAR_GAP;
-    // 2. Features header + entries (or the empty box)
-    y += 16.0 + 8.0;
+    // 2. Features header + entries (an empty list is just the header line)
+    y += 16.0 + if state.features.is_empty() { 0.0 } else { 8.0 };
     let mut feature_rows = Vec::new();
     for i in 0..state.features.len() {
         feature_rows.push(Rect::new(x, y + i as f32 * (FEATURE_ROW_H + 4.0), w, FEATURE_ROW_H));
@@ -244,26 +244,6 @@ pub fn draw_sidebar_live(
         TextAlign::Right,
         None,
     );
-    y += 16.0 + 8.0;
-
-    if state.features.is_empty() {
-        let empty_box = Rect::new(x, y, w, 34.0);
-        fill_rect(dl, empty_box, c.bg_kuyu, R_ROW);
-        draw_text_centered(
-            dl,
-            painter,
-            "Henüz bir şey yok",
-            empty_box.x + 12.0,
-            empty_box.y,
-            empty_box.h,
-            FONT_SMALL,
-            FontFamily::Ui,
-            Weight::Regular,
-            c.text_soluk,
-            TextAlign::Left,
-            None,
-        );
-    }
     for (i, (entry, rect)) in state.features.iter().zip(&sl.feature_rows).enumerate() {
         let im = state.motion.interaction(&HitTarget::FeatureEntry(i));
         let vis = draw_interactive_surface(
@@ -863,6 +843,19 @@ pub fn draw_sidebar_live(
     );
 }
 
+/// Drop trailing `" · "` parts (elapsed time first, then RAM) until the subtitle fits `max_w`, so the
+/// row never ends in a mid-word ellipsis. The agent and status parts always stay.
+fn fit_subtitle(painter: &mut CpuPainter, subtitle: &str, max_w: f32) -> String {
+    let mut parts: Vec<&str> = subtitle.split(" · ").collect();
+    while parts.len() > 2
+        && measure_width(painter, &parts.join(" · "), FONT_SMALL, FontFamily::Ui, Weight::Regular)
+            > max_w
+    {
+        parts.pop();
+    }
+    parts.join(" · ")
+}
+
 /// Draw a live [`SessionEntry`] row in the sidebar, including `AgentKind` icon, status badges,
 /// inline RAM/branch pills, and subtle right-side `⋯` menu trigger.
 pub fn draw_session_entry_row(
@@ -1240,6 +1233,7 @@ fn draw_session_entry_row_animated(
         SubtextTone::Returned => c.accent_nane,
         SubtextTone::Error => c.err_gul,
     };
+    let subtitle = fit_subtitle(painter, &subtitle, text_w);
     draw_text_centered(
         dl,
         painter,

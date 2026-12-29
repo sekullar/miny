@@ -3401,8 +3401,7 @@ impl AppModel {
     }
 
     pub fn ensure_active_size(&mut self, wanted_cols: u16, wanted_rows: u16) {
-        let cols = wanted_cols.max(1);
-        let rows = wanted_rows.max(1);
+        let (cols, rows) = ade_term::clamp_grid_size(wanted_cols, wanted_rows);
         self.default_cols = cols;
         self.default_rows = rows;
         let Some(id) = self.active_session else {

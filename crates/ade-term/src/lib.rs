@@ -12,10 +12,17 @@ use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::{Config, Term};
+use alacritty_terminal::term::{Config, MIN_COLUMNS, MIN_SCREEN_LINES, Term};
 use alacritty_terminal::tty::{self, Options, Shell};
 
 pub use alacritty_terminal;
+
+/// Smallest grid the terminal core supports. With a single column, reflowing a double-width
+/// character never terminates: alacritty wraps it onto a new line forever, allocating a row each
+/// time while holding the terminal lock.
+pub fn clamp_grid_size(cols: u16, lines: u16) -> (u16, u16) {
+    (cols.max(MIN_COLUMNS as u16), lines.max(MIN_SCREEN_LINES as u16))
+}
 
 /// Terminal olaylarini arayuze "yeniden ciz" diye ileten kopru.
 #[derive(Clone)]
@@ -104,9 +111,10 @@ impl Default for SpawnOptions {
 impl Session {
     /// `wake`: ekran degisince (herhangi bir thread'den) cagrilir; arayuz bunda yeniden cizim ister.
     pub fn spawn(
-        opts: SpawnOptions,
+        mut opts: SpawnOptions,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> std::io::Result<Session> {
+        (opts.cols, opts.lines) = clamp_grid_size(opts.cols, opts.lines);
         let restart_opts = opts.clone();
         let restart_wake = wake.clone();
         let exit_code = Arc::new(Mutex::new(None));
@@ -176,8 +184,7 @@ impl Session {
 
     /// Restart with the latest terminal grid dimensions.
     pub fn restart_with_size(&mut self, cols: u16, lines: u16) -> std::io::Result<()> {
-        self.opts.cols = cols.max(1);
-        self.opts.lines = lines.max(1);
+        (self.opts.cols, self.opts.lines) = clamp_grid_size(cols, lines);
         let next = Self::spawn(self.opts.clone(), self.wake.clone())?;
         next.set_visible(self.visible.load(Ordering::Relaxed));
         *self = next;
@@ -223,6 +230,7 @@ impl Session {
     }
 
     pub fn resize(&self, cols: u16, lines: u16) {
+        let (cols, lines) = clamp_grid_size(cols, lines);
         let ws = WindowSize {
             num_lines: lines,
             num_cols: cols,
@@ -585,6 +593,35 @@ mod tests {
         assert_eq!(session.term.lock().screen_lines(), 37);
         wait_exit(&session);
         assert_eq!(session.exit_code(), Some(7));
+    }
+
+    /// Regression: a one-column resize with a double-width character on screen used to loop
+    /// forever inside alacritty's reflow and eat all memory.
+    #[cfg(windows)]
+    #[test]
+    fn one_column_resize_is_clamped_and_wide_chars_reflow() {
+        let _guard = TERM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let session = Session::spawn(
+            SpawnOptions {
+                program: "cmd.exe".into(),
+                args: vec!["/C".into(), "exit 0".into()],
+                ..Default::default()
+            },
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        // Checked before any wide character exists, so a regression fails here instead of hanging.
+        session.resize(1, 1);
+        assert_eq!(session.term.lock().columns(), MIN_COLUMNS);
+        session.resize(80, 24);
+        {
+            let mut parser: alacritty_terminal::vte::ansi::Processor = Default::default();
+            parser.advance(&mut *session.term.lock(), "a\u{65e5}\u{672c}\u{8a9e}".as_bytes());
+        }
+        session.resize(1, 1);
+        assert_eq!(session.term.lock().columns(), MIN_COLUMNS);
+        session.resize(80, 24);
+        assert_eq!(session.term.lock().columns(), 80);
     }
 
     #[test]

@@ -11,6 +11,7 @@ mod remote;
 mod remote_view;
 mod claude_screen;
 mod console;
+mod design_demo;
 mod sound;
 mod transcript_ministur;
 mod updater;
@@ -301,6 +302,16 @@ fn hash_terminal_rows(rows: &[Vec<Cell>], cursor: (usize, usize)) -> Vec<u64> {
 fn scaled_cell_metrics(scale: f32) -> (f32, f32) {
     let s = scale.clamp(0.75, 1.5);
     (TERMINAL_CELL_WIDTH * s, TERMINAL_LINE_HEIGHT * s)
+}
+
+/// Size to draw at, or `None` when there is nothing to draw. Windows reports a small non-zero
+/// client area (about 160x28) for a minimized borderless window, so checking for zero is not
+/// enough: laying out at that size would squeeze the live terminal grid down to a single column.
+fn drawable_size(
+    size: winit::dpi::PhysicalSize<u32>,
+    minimized: bool,
+) -> Option<winit::dpi::PhysicalSize<u32>> {
+    (!minimized && size.width > 0 && size.height > 0).then_some(size)
 }
 
 fn scaled_grid_capacity(content_rect: Rect, cell_w: f32, cell_h: f32) -> (usize, usize) {
@@ -777,11 +788,14 @@ impl App {
         let Some(window) = self.window.as_ref().cloned() else {
             return;
         };
-        let size = window.inner_size();
-        if size.width == 0 || size.height == 0 {
-            return;
-        }
+        // Also paces redraw requests that are skipped while minimized.
         self.last_draw_started = Instant::now();
+        let Some(size) = drawable_size(
+            window.inner_size(),
+            window.is_minimized().unwrap_or(false),
+        ) else {
+            return;
+        };
         let dpi = window.scale_factor() as f32;
         let (cell_w, cell_h) = scaled_cell_metrics(self.model.settings.terminal_font_scale());
         let size_changed = self.size != (size.width, size.height);
@@ -2004,6 +2018,14 @@ fn main() {
         .is_some_and(|arg| arg == "--version" || arg == "-V")
     {
         println!("Miny {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if args.first().is_some_and(|arg| arg == "--design-demo") {
+        let theme = args
+            .get(1)
+            .and_then(|slug| ade_ui::theme::ColorTheme::ALL.into_iter().find(|t| t.slug() == slug))
+            .unwrap_or_default();
+        design_demo::run(theme);
         return;
     }
     if args.first().is_some_and(|arg| arg == "--measure-sessions") {
@@ -3287,6 +3309,15 @@ mod tests {
     use ade_ui::terminal_grid_capacity;
     use model::{SearchAction, mouse_buffer_cell, mouse_button_bytes, search_action, wheel_bytes};
     static PTY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn minimized_window_is_never_drawn() {
+        let size = |w, h| winit::dpi::PhysicalSize::new(w, h);
+        // What Windows reports for a minimized borderless window.
+        assert_eq!(drawable_size(size(160, 28), true), None);
+        assert_eq!(drawable_size(size(0, 0), false), None);
+        assert_eq!(drawable_size(size(1280, 800), false), Some(size(1280, 800)));
+    }
 
     #[test]
     fn terminal_grid_becomes_display_list_command_and_resizes() {
