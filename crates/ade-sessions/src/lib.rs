@@ -1695,7 +1695,18 @@ impl SessionManager {
             })
             .chain(std::iter::once(false))
             .collect();
-        let (metrics, images) = private_usage_trees_with_images(&roots, &want_images);
+        // The job object also knows processes whose parent chain is broken (Git Bash `exec`).
+        let mut members: Vec<Vec<u32>> = live
+            .iter()
+            .map(|&(id, _)| {
+                self.session(id)
+                    .and_then(|s| s.terminal.as_ref())
+                    .map(TermSession::job_process_ids)
+                    .unwrap_or_default()
+            })
+            .collect();
+        members.push(members.iter().flatten().copied().collect());
+        let (metrics, images) = private_usage_trees_with_images(&roots, &want_images, &members);
         let by_session: HashMap<SessionId, (Option<u64>, Vec<String>)> = live
             .iter()
             .enumerate()
@@ -1895,17 +1906,21 @@ pub fn private_usage_trees(roots: &[u32]) -> Vec<Option<u64>> {
 
 /// Measure several process trees and optionally collect descendant executable image names
 /// from the exact same single ToolHelp32 snapshot (never reads command lines or arguments).
+/// `members` holds extra PIDs known to belong to each root (its job object), whatever their
+/// parent chain says; a missing entry means none.
 #[cfg(windows)]
 pub fn private_usage_trees_with_images(
     roots: &[u32],
     want_images: &[bool],
+    members: &[Vec<u32>],
 ) -> (Vec<Option<u64>>, Vec<Vec<String>>) {
-    windows::tree_metrics_with_images(roots, want_images)
+    windows::tree_metrics_with_images(roots, want_images, members)
 }
 #[cfg(not(windows))]
 pub fn private_usage_trees_with_images(
     roots: &[u32],
     _want_images: &[bool],
+    _members: &[Vec<u32>],
 ) -> (Vec<Option<u64>>, Vec<Vec<String>>) {
     (vec![None; roots.len()], vec![Vec::new(); roots.len()])
 }
@@ -2262,6 +2277,26 @@ mod windows {
         found.into_iter().collect()
     }
 
+    /// Whether the process that started `pid` is still running (and is not a reused PID).
+    /// A command run through a shell keeps its launcher alive; a background server that outlives
+    /// its launcher (`agy server`) does not, so it is not mistaken for a running task.
+    pub(super) fn has_live_parent(
+        rows: &[(u32, u32)],
+        pid: u32,
+        mut lookup_time: impl FnMut(u32) -> Option<u64>,
+    ) -> bool {
+        let Some(&(_, parent)) = rows.iter().find(|(p, _)| *p == pid) else {
+            return false;
+        };
+        if !rows.iter().any(|(p, _)| *p == parent) {
+            return false;
+        }
+        match (lookup_time(parent), lookup_time(pid)) {
+            (Some(parent_created), Some(child_created)) => child_created >= parent_created,
+            _ => false,
+        }
+    }
+
     pub fn direct_children(root: u32) -> Vec<u32> {
         snapshot()
             .into_iter()
@@ -2304,12 +2339,13 @@ mod windows {
 
     pub fn tree_metrics(roots: &[u32]) -> Vec<Option<u64>> {
         let want = vec![false; roots.len()];
-        tree_metrics_with_images(roots, &want).0
+        tree_metrics_with_images(roots, &want, &[]).0
     }
 
     pub fn tree_metrics_with_images(
         roots: &[u32],
         want_images: &[bool],
+        members: &[Vec<u32>],
     ) -> (Vec<Option<u64>>, Vec<Vec<String>>) {
         let detailed = snapshot_detailed();
         let rows: Vec<(u32, u32)> = detailed.iter().map(|&(pid, parent, _)| (pid, parent)).collect();
@@ -2325,10 +2361,23 @@ mod windows {
                 images.push(Vec::new());
                 continue;
             }
-            let desc = descendants_from(&rows, *root);
+            let mut desc = descendants_from(&rows, *root);
+            let known: HashSet<u32> = desc.iter().copied().collect();
+            let detached: Vec<u32> = members
+                .get(idx)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|pid| pid != root && !known.contains(pid) && image_by_pid.contains_key(pid))
+                .collect();
             if want_images.get(idx).copied().unwrap_or(false) {
                 let mut imgs: Vec<String> = desc
                     .iter()
+                    .chain(
+                        detached
+                            .iter()
+                            .filter(|&&pid| has_live_parent(&rows, pid, process_creation_time)),
+                    )
                     .filter_map(|pid| image_by_pid.get(pid).map(|s| (*s).to_owned()))
                     .collect();
                 imgs.sort_unstable();
@@ -2336,6 +2385,7 @@ mod windows {
             } else {
                 images.push(Vec::new());
             }
+            desc.extend(detached);
             let mut ids = desc;
             ids.push(*root);
             metrics.push(Some(ids.into_iter().filter_map(process_private_bytes).sum()));
@@ -2379,6 +2429,18 @@ pub const RAM_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn a_detached_process_counts_as_running_only_while_its_launcher_lives() {
+        // 20 <- 10 (alive), 21 <- 99 (gone), 22 <- 11 (PID reused by a younger process).
+        let rows = [(10, 1), (11, 1), (20, 10), (21, 99), (22, 11)];
+        let created = |pid: u32| Some(match pid { 10 => 5, 11 => 90, _ => 50 });
+        assert!(windows::has_live_parent(&rows, 20, created));
+        assert!(!windows::has_live_parent(&rows, 21, created));
+        assert!(!windows::has_live_parent(&rows, 22, created));
+        assert!(!windows::has_live_parent(&rows, 77, created));
+    }
+
     #[test]
     fn delegated_agents_lists_other_agent_clis_once_and_never_the_sessions_own() {
         let imgs = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();

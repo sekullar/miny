@@ -207,6 +207,19 @@ impl Session {
         self.process_id
     }
 
+    /// PIDs of every live process in this session's job object. Unlike the parent chain this also
+    /// covers processes whose parent already exited (Git Bash `exec`, detached helpers).
+    pub fn job_process_ids(&self) -> Vec<u32> {
+        #[cfg(windows)]
+        {
+            self._job.process_ids()
+        }
+        #[cfg(not(windows))]
+        {
+            Vec::new()
+        }
+    }
+
     /// Whether the child exit event has arrived, including when the OS supplied no code.
     pub fn has_exited(&self) -> bool {
         self.exit_code
@@ -284,6 +297,13 @@ mod windows_job {
             length: u32,
         ) -> i32;
         fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn QueryInformationJobObject(
+            job: Handle,
+            class: i32,
+            info: *mut c_void,
+            length: u32,
+            returned: *mut u32,
+        ) -> i32;
         fn TerminateProcess(process: Handle, exit_code: u32) -> i32;
         fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
         fn CloseHandle(handle: Handle) -> i32;
@@ -359,6 +379,41 @@ mod windows_job {
                     return Err(error);
                 }
                 Ok(Self(job))
+            }
+        }
+
+        /// Live members of the job, including nested jobs. Empty when the query fails.
+        pub fn process_ids(&self) -> Vec<u32> {
+            const JOB_OBJECT_BASIC_PROCESS_ID_LIST: i32 = 3;
+            const ERROR_MORE_DATA: i32 = 234;
+            // JOBOBJECT_BASIC_PROCESS_ID_LIST: two u32 counters, then one usize per process.
+            const HEADER: usize = 8 / std::mem::size_of::<usize>();
+            let mut capacity = 64usize;
+            loop {
+                let mut buffer = vec![0usize; HEADER + capacity];
+                let ok = unsafe {
+                    QueryInformationJobObject(
+                        self.0,
+                        JOB_OBJECT_BASIC_PROCESS_ID_LIST,
+                        buffer.as_mut_ptr().cast(),
+                        std::mem::size_of_val(buffer.as_slice()) as u32,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    let more = io::Error::last_os_error().raw_os_error() == Some(ERROR_MORE_DATA);
+                    if more && capacity < 16_384 {
+                        capacity *= 4;
+                        continue;
+                    }
+                    return Vec::new();
+                }
+                let listed = unsafe { *buffer.as_ptr().cast::<u32>().add(1) } as usize;
+                return buffer[HEADER..]
+                    .iter()
+                    .take(listed)
+                    .map(|&pid| pid as u32)
+                    .collect();
             }
         }
     }

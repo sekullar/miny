@@ -8724,6 +8724,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Claude's Bash tool runs commands through Git Bash, whose `exec` leaves the agent with a dead
+    /// parent PID. The row must still appear although the parent chain is broken.
+    #[cfg(windows)]
+    #[test]
+    fn an_agent_started_through_git_bash_still_appears_as_a_child_row() {
+        let bash = std::path::Path::new(r"C:\Program Files\Git\usr\bin\bash.exe");
+        if !bash.exists() {
+            eprintln!("Git Bash is not installed; skipping");
+            return;
+        }
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("miny-delegate-bash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_agy = dir.join("agy.exe");
+        std::fs::copy(r"C:\Windows\System32\PING.EXE", &fake_agy).expect("copy ping as agy.exe");
+        let script = dir.join("run.sh");
+        std::fs::write(
+            &script,
+            "export PATH=/usr/bin:$PATH\n(exec timeout 60 ./agy.exe -n 25 127.0.0.1 >/dev/null) &\nsleep 25\n",
+        )
+        .unwrap();
+        let mut model = AppModel::new(Arc::new(|| {}));
+        model.reduce(AppEvent::SpawnCustom {
+            agent: ProcessAgent::Claude,
+            cwd: dir.clone(),
+            program: bash.display().to_string(),
+            args: vec!["run.sh".into()],
+        });
+        let id = model.active_session.expect("session");
+        let root = model.manager.session(id).and_then(|s| s.root_pid()).expect("root pid");
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut titles: Vec<String> = Vec::new();
+        while Instant::now() < deadline {
+            model.manager.sample_ram();
+            model.sync_ui();
+            titles = model
+                .ui
+                .session_by_id(&id.as_ui_id())
+                .map(|e| e.children.iter().map(|c| c.title.clone()).collect())
+                .unwrap_or_default();
+            if !titles.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let by_parent_chain = ade_sessions::descendant_image_names(root);
+        eprintln!("parent chain sees: {by_parent_chain:?}");
+        model.manager.terminate_all();
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(titles, vec!["agy".to_owned()], "the delegated agent shows as a child row");
+    }
+
     #[test]
     fn restarting_a_claude_session_without_a_conversation_does_not_continue_another_one() {
         let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
