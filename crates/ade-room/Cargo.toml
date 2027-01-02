@@ -1,0 +1,7 @@
+[package]
+name = "ade-room"
+version = "0.1.9-7"
+edition = "2024"
+
+[dependencies]
+ade-remote = { path = "../ade-remote" }

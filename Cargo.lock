@@ -48,6 +48,13 @@ name = "ade-remote"
 version = "0.1.9-7"
 
 [[package]]
+name = "ade-room"
+version = "0.1.9-7"
+dependencies = [
+ "ade-remote",
+]
+
+[[package]]
 name = "ade-sessions"
 version = "0.1.9-7"
 dependencies = [
