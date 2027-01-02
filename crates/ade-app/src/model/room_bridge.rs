@@ -1,16 +1,17 @@
 //! The open room inside [`AppModel`]: what its agents are doing, and typing the wake line.
-#![allow(dead_code)] // opened from the room screen
 
 use std::time::{Duration, Instant};
 
 use ade_room::{Activity, AgentKind, RoomTool, SeatId};
 use ade_sessions::{AgentKind as ProcessAgent, SessionId, SessionState as ProcessState};
-use ade_ui::state::SessionStatus;
+use ade_ui::{SpringState, state::SessionStatus};
 
-use super::{AppModel, FINISH_QUIET, QUESTION_RECHECK};
+use super::{AppModel, FINISH_QUIET, MINISTUR_SCROLL_SPRING_SPEC, QUESTION_RECHECK};
 use crate::{
     room_host::{RoomHost, SessionState},
     room_text,
+    room_view::RoomView,
+    text_edit::TextEdit,
     type_guard::{self, TypeBlock},
 };
 
@@ -31,6 +32,18 @@ pub(super) struct OpenRoom {
     wakes: Vec<SessionId>,
     next_look: Option<Instant>,
     look_again: bool,
+    pub(super) view: RoomView,
+    /// The message being written.
+    pub(super) edit: TextEdit,
+    pub(super) scroll: SpringState,
+    /// The window shows the room, as long as no session is active.
+    pub(super) front: bool,
+    /// The plan covers the conversation in a narrow window.
+    pub(super) plan_open: bool,
+    /// Highlighted nickname suggestion.
+    pub(super) picked: usize,
+    /// Start of the tag whose suggestions were closed with Escape.
+    pub(super) closed_tag: Option<usize>,
 }
 
 /// What the user typed into a terminal since the last Enter.
@@ -42,13 +55,25 @@ pub(super) struct TypedKeys {
 
 impl OpenRoom {
     pub(super) fn new(host: RoomHost) -> OpenRoom {
-        OpenRoom { host, wakes: Vec::new(), next_look: None, look_again: false }
+        OpenRoom {
+            host,
+            wakes: Vec::new(),
+            next_look: None,
+            look_again: false,
+            view: RoomView::default(),
+            edit: TextEdit::default(),
+            scroll: SpringState::settled(0.0, MINISTUR_SCROLL_SPRING_SPEC),
+            front: false,
+            plan_open: false,
+            picked: 0,
+            closed_tag: None,
+        }
     }
 }
 
 impl AppModel {
-    /// Lets the open room follow its sessions and wakes those it names. Returns whether a wake line
-    /// was typed.
+    /// Lets the open room follow its sessions and wakes those it names. Returns whether the window
+    /// has to be drawn again.
     pub fn tick_room(&mut self, now: Instant, now_ms: u64) -> bool {
         let Some(mut open) = self.room.take() else {
             return false;
@@ -71,8 +96,13 @@ impl AppModel {
             })
             .collect();
         for (_, id) in &bound {
-            if let Some(resume) = self.manager.resume_id(*id) {
-                open.host.set_resume(*id, resume);
+            if self.room_session_is_gone(*id) {
+                open.host.unbind(*id);
+                continue;
+            }
+            let resume = self.manager.session(*id).and_then(|s| self.claude_resume_id(s));
+            if let Some(resume) = resume {
+                open.host.set_resume(*id, &resume);
             }
             open.host.set_helpers(*id, &self.room_helpers(*id));
         }
@@ -96,7 +126,7 @@ impl AppModel {
             !sent
         });
         self.room = Some(open);
-        typed
+        self.sync_room() || typed
     }
 
     /// When [`AppModel::tick_room`] has to run again without an event.
@@ -115,6 +145,7 @@ impl AppModel {
     }
 
     /// Answers a tool call that came in for `session`.
+    #[allow(dead_code)] // called once the tools' connection is there
     pub fn room_call(&mut self, session: SessionId, tool: RoomTool, now_ms: u64) -> Result<String, String> {
         match &mut self.room {
             Some(open) => open.host.answer(session, tool, now_ms),

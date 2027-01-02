@@ -4,6 +4,7 @@
 //! `TerminalView` holds only per-session viewport/render state (`selection`, `hashes`, `scroll`, `cols`, `rows`).
 
 mod room_bridge;
+mod room_ui;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -966,6 +967,7 @@ pub struct AppModel {
     queued_submits: HashMap<SessionId, QueuedSubmit>,
     /// The shared room that is open, if any.
     room: Option<room_bridge::OpenRoom>,
+    room_ui: room_ui::RoomUi,
     /// Keys the user typed into a terminal and has not sent yet.
     typed_keys: HashMap<SessionId, room_bridge::TypedKeys>,
     /// Everything guarded typing wrote, per session.
@@ -1098,6 +1100,7 @@ impl AppModel {
             pending_submits: HashMap::new(),
             queued_submits: HashMap::new(),
             room: None,
+            room_ui: room_ui::RoomUi::default(),
             typed_keys: HashMap::new(),
             #[cfg(test)]
             typed_log: std::cell::RefCell::default(),
@@ -1185,6 +1188,9 @@ impl AppModel {
                 Effects::damage(DamageKind::Chrome)
             }
             ClipboardContent::Text(text) => {
+                if self.paste_into_room(&text) {
+                    return Effects::damage(DamageKind::Chrome);
+                }
                 if self.ui.picker.open && self.ui.picker.focus == PickerFocus::Folder {
                     let first_line = text
                         .lines()
@@ -1674,6 +1680,7 @@ impl AppModel {
             .manager
             .sessions()
             .iter()
+            .filter(|session| self.room_nick(session.info.id).is_none())
             .map(|session| {
                 (
                     session.info.agent,
@@ -1835,7 +1842,9 @@ impl AppModel {
     pub fn snapshot_persisted_state(&self) -> AppState {
         let mut sessions = Vec::with_capacity(self.manager.sessions().len());
         let mut id_to_idx: HashMap<SessionId, usize> = HashMap::new();
-        for (idx, s) in self.manager.sessions().iter().enumerate() {
+        // The room keeps its own agents and starts them again when it is opened.
+        let own = self.manager.sessions().iter().filter(|s| self.room_nick(s.info.id).is_none());
+        for (idx, s) in own.enumerate() {
             id_to_idx.insert(s.info.id, idx);
             sessions.push(PersistedSession {
                 agent: to_persisted_agent(s.info.agent),
@@ -2583,12 +2592,21 @@ impl AppModel {
             Some(hub) => hub.short_status(crate::remote::now_ms()),
             None => ("Kapalı".to_owned(), false),
         };
-        vec![FeatureEntry {
-            icon: "phone".into(),
-            label: "Uzaktan yönetme".into(),
-            status,
-            active,
-        }]
+        let (room_status, room_open) = self.room_feature_status();
+        vec![
+            FeatureEntry {
+                icon: "phone".into(),
+                label: "Uzaktan yönetme".into(),
+                status,
+                active,
+            },
+            FeatureEntry {
+                icon: "room".into(),
+                label: "Ortak oda".into(),
+                status: room_status,
+                active: room_open,
+            },
+        ]
     }
 
     fn remote_row_status(&self, now_ms: u64) -> (String, String) {
@@ -2682,6 +2700,9 @@ impl AppModel {
     /// Snap the active session back to live bottom (`display_offset == 0` in Code, `scroll_offset == 0`
     /// in Ministür) and resume auto-follow. Returns `true` if the viewport was scrolled up beforehand.
     pub fn scroll_active_to_bottom(&mut self) -> bool {
+        if self.room_in_front() {
+            return self.set_room_scroll(0.0);
+        }
         let Some(id) = self.active_session else {
             return false;
         };
@@ -3523,7 +3544,7 @@ impl AppModel {
             .manager
             .sessions()
             .iter()
-            .filter(|session| !session.info.tab_open)
+            .filter(|session| !session.info.tab_open && self.room_nick(session.info.id).is_none())
             .map(|session| {
                 (
                     session.info.agent,
@@ -3608,6 +3629,9 @@ impl AppModel {
                 s.info.title.clone(),
                 project,
             );
+            if let Some(nick) = self.room_nick(s.info.id) {
+                entry.title = format!("{nick} · ortak oda");
+            }
             entry.folder_path = Some(folder_str);
             entry.status = to_ui_status(&s.info.state);
             entry.unread = s.info.unread;
@@ -3894,7 +3918,9 @@ impl AppModel {
             self.transcript_slots.clear();
         }
         self.refresh_tui_overlay();
-        self.ui.content = if self.active_session.is_none() {
+        self.ui.content = if self.room_in_front() {
+            std::mem::replace(&mut self.ui.content, MainContent::ExternalTerminal { input_bar: None })
+        } else if self.active_session.is_none() {
             MainContent::Welcome {
                 sessions: self
                     .recent_sessions
@@ -4188,6 +4214,7 @@ impl AppModel {
             self.ui.terminal_scroll_visible = 0;
         };
 
+        let room_changed = self.sync_room();
         self.motion.sync_targets(&self.ui);
         self.motion.apply_to_ui(&mut self.ui);
         self.ui.motion.mascot_phase = self.mascot_phase;
@@ -4204,6 +4231,7 @@ impl AppModel {
             )
         });
         before != after
+            || room_changed
             || before_tabs != self.ui.open_tabs
             || before_active != self.ui.active_session
             || before_banner != after_banner
@@ -4752,6 +4780,13 @@ impl AppModel {
             AppEvent::FolderPicked(outcome) => {
                 self.folder_dialog_open = false;
                 self.ui.picker.browse_open = false;
+                let picked = match &outcome {
+                    FolderPickOutcome::Selected(path) => Some(path.as_path()),
+                    _ => None,
+                };
+                if !matches!(outcome, FolderPickOutcome::Failed(_)) && self.room_folder_picked(picked) {
+                    return Effects::damage(DamageKind::Chrome);
+                }
                 match outcome {
                     FolderPickOutcome::Selected(path) => {
                         let normalized = normalize_windows_folder_path(&path.to_string_lossy());
@@ -4965,7 +5000,7 @@ impl AppModel {
 
     pub fn is_scroll_animating(&self) -> bool {
         let Some(id) = self.active_session else {
-            return false;
+            return self.room_scroll_animating();
         };
         if matches!(self.ui.content, MainContent::Ministur(_)) {
             self.ministur_scroll_spring
@@ -5032,6 +5067,9 @@ impl AppModel {
             let (stream_rect, metrics) =
                 compute_ministur_scroll_metrics_approx(self.last_content_rect, data, None);
             metrics.is_scrollable().then_some((stream_rect, metrics))
+        } else if let MainContent::Room(data) = &self.ui.content {
+            let (rect, metrics) = ade_ui::room::compute_room_scroll_metrics_approx(self.last_content_rect, data);
+            metrics.is_scrollable().then_some((rect, metrics))
         } else if matches!(self.ui.content, MainContent::ExternalTerminal { .. }) {
             let metrics = ScrollMetrics {
                 total: (self.ui.terminal_scroll_history + self.ui.terminal_scroll_visible) as f32,
@@ -5047,6 +5085,9 @@ impl AppModel {
     }
 
     fn apply_exact_scroll_offset(&mut self, target_offset: f32) -> DamageKind {
+        if self.room_in_front() {
+            return if self.set_room_scroll(target_offset) { DamageKind::Chrome } else { DamageKind::None };
+        }
         let Some(id) = self.active_session else {
             return DamageKind::None;
         };
@@ -5160,6 +5201,9 @@ impl AppModel {
         self.mouse_cell = cell;
         if delta_lines.abs() < 1e-4 && delta_px.abs() < 1e-4 && discrete_steps == 0 {
             return Effects::damage(DamageKind::None);
+        }
+        if self.room_in_front() {
+            return self.scroll_room(delta_px);
         }
         let Some(id) = self.active_session else {
             return Effects::damage(DamageKind::None);
@@ -5342,7 +5386,7 @@ impl AppModel {
 
     fn advance_scroll_springs(&mut self, dt: f32) -> bool {
         let Some(id) = self.active_session else {
-            return false;
+            return self.room_in_front() && self.advance_room_scroll(dt);
         };
         let reduced = self.motion.reduced_motion;
         if let MainContent::Ministur(data) = &mut self.ui.content {
@@ -5547,7 +5591,9 @@ impl AppModel {
     /// welcome screen can resume the exact conversation), kills the process
     /// and drops every per-session cache, including the sidebar row.
     fn terminate_session(&mut self, id: SessionId) {
-        if let Some((agent, cwd, title, resume_id)) = self.manager.session(id).map(|session| {
+        // The conversation of an agent in the room goes on in the room.
+        let leaves = self.manager.session(id).filter(|_| self.room_nick(id).is_none());
+        if let Some((agent, cwd, title, resume_id)) = leaves.map(|session| {
             (
                 session.info.agent,
                 session.info.cwd.clone(),
@@ -5692,6 +5738,9 @@ impl AppModel {
     }
 
     fn reduce_hit(&mut self, hit: HitTarget, pointer_logical: (f32, f32)) -> Effects {
+        if let Some(effects) = self.reduce_room_hit(&hit, pointer_logical) {
+            return effects;
+        }
         match hit {
             HitTarget::WelcomeStart => {
                 self.open_picker();
@@ -6681,6 +6730,9 @@ impl AppModel {
     }
 
     fn reduce_key(&mut self, key: AppKey, text: Option<&str>, mods: KeyMods) -> Effects {
+        if let Some(effects) = self.reduce_room_key(&key, text, mods) {
+            return effects;
+        }
         let ministur_active = self.ministur_view_active()
             && !self.ui.picker.open
             && self.ui.confirm.is_none()
@@ -7568,7 +7620,7 @@ mod tests {
         let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut model = AppModel::new(Arc::new(|| {}));
         model.sync_ui();
-        assert_eq!(model.ui.features.len(), 1);
+        assert_eq!(model.ui.features.len(), 2, "remote management and the shared room");
         assert_eq!(model.ui.features[0].icon, "phone");
         assert_eq!(model.ui.features[0].status, "Kapalı");
 

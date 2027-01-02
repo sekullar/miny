@@ -1,6 +1,5 @@
 //! What the person at this computer sees of a room: the conversation, the seats and the plan, as
 //! text that is ready to be drawn.
-#![allow(dead_code)] // wired up with the room screen
 
 use std::{
     collections::{BTreeMap, BTreeSet},
