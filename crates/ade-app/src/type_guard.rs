@@ -9,6 +9,7 @@ use ade_term::alacritty_terminal::event::EventListener;
 use ade_term::alacritty_terminal::grid::Dimensions;
 use ade_term::alacritty_terminal::index::{Column, Line};
 use ade_term::alacritty_terminal::term::Term;
+use ade_term::alacritty_terminal::term::cell::Flags;
 
 use crate::ministur_parse::{TuiReadiness, detect_tui_readiness};
 use crate::prompt_screen::{option_line, parse_choice_prompt};
@@ -96,6 +97,23 @@ pub fn live_screen_text<T: EventListener>(term: &Term<T>) -> String {
         text.push('\n');
     }
     text
+}
+
+/// Whether the agent's input line holds typed text; `None` when it shows no input line. The hint an
+/// empty line shows is drawn dim.
+pub fn input_has_text<T: EventListener>(term: &Term<T>) -> Option<bool> {
+    let grid = term.grid();
+    (0..grid.screen_lines()).rev().find_map(|line| {
+        let row = &grid[Line(i32::try_from(line).unwrap_or(i32::MAX))];
+        let blank = |c: char| c == '\0' || c == '│' || c.is_whitespace();
+        let mut cells = (0..grid.columns()).map(|c| &row[Column(c)]).skip_while(|cell| blank(cell.c));
+        cells.next().filter(|cell| matches!(cell.c, '❯' | '›' | '>'))?;
+        let mut rest = cells.peekable();
+        if rest.peek().is_some_and(|cell| !blank(cell.c)) {
+            return None;
+        }
+        Some(rest.find(|cell| !blank(cell.c)).is_some_and(|cell| !cell.flags.contains(Flags::DIM)))
+    })
 }
 
 #[cfg(test)]

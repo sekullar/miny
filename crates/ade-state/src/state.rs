@@ -1460,50 +1460,48 @@ pub fn load_state(path: &Path) -> StateLoadOutcome {
     }
 }
 
-/// Atomically write `state` to `path` via a sibling temporary file + rename.
-/// Retries briefly on Windows sharing violations and always removes the temp file on failure.
+/// Atomically write `state` to `path`.
 pub fn save_state_atomic(path: &Path, state: &AppState) -> Result<(), StateError> {
-    let parent = path.parent().ok_or(StateError::IoFailed)?;
-    fs::create_dir_all(parent).map_err(|_| StateError::IoFailed)?;
+    write_atomic(path, serialize_state(state).as_bytes()).map_err(|_| StateError::IoFailed)
+}
 
-    let json = serialize_state(state);
+/// Write `bytes` to `path` via a sibling temporary file + rename, creating the folder if needed.
+/// Retries briefly on Windows sharing violations and always removes the temp file on failure.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    fs::create_dir_all(parent)?;
     let seq = STATE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.tmp.{}.{seq}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("state.json"),
-        std::process::id()
-    );
-    let tmp_path = parent.join(tmp_name);
+    let tmp_path = parent.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
 
-    {
-        use std::io::Write as _;
-        let mut file = fs::File::create(&tmp_path).map_err(|_| StateError::IoFailed)?;
-        if file.write_all(json.as_bytes()).is_err() || file.sync_all().is_err() {
-            drop(file);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(StateError::IoFailed);
-        }
+    let mut file = fs::File::create(&tmp_path)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = written {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
     }
 
-    for attempt in 0..5 {
-        if fs::rename(&tmp_path, path).is_ok() {
+    let mut attempt = 0;
+    loop {
+        let Err(error) = fs::rename(&tmp_path, path) else {
             return Ok(());
-        }
+        };
         #[cfg(windows)]
         {
             if replace_file_windows(&tmp_path, path) {
                 return Ok(());
             }
         }
-        if attempt < 4 {
-            std::thread::sleep(Duration::from_millis(10 * (attempt + 1)));
+        attempt += 1;
+        if attempt == 5 {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(error);
         }
+        std::thread::sleep(Duration::from_millis(10 * attempt));
     }
-
-    let _ = fs::remove_file(&tmp_path);
-    Err(StateError::IoFailed)
 }
 
 #[cfg(windows)]

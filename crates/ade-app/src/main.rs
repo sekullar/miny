@@ -12,6 +12,9 @@ mod remote_view;
 mod claude_screen;
 mod console;
 mod design_demo;
+mod room_files;
+mod room_host;
+mod room_text;
 mod sound;
 mod transcript_ministur;
 mod type_guard;
@@ -1570,7 +1573,8 @@ impl ApplicationHandler<Wake> for App {
         let window_visible = self.window.as_ref().is_some_and(|window| {
             !window.is_minimized().unwrap_or(false) && window.is_visible().unwrap_or(true)
         });
-        if self.model.tick_ministur_submit_if_due(now) {
+        let room_typed = self.model.tick_room(now, remote::now_ms());
+        if self.model.tick_ministur_submit_if_due(now) || room_typed {
             self.request_redraw(DamageKind::Chrome);
         }
         if window_visible && self.model.tick_activity_timeout_if_due(now) {
@@ -1660,6 +1664,9 @@ impl ApplicationHandler<Wake> for App {
         // A message on its way to an agent does not wait for the window to be shown.
         if let Some(submit_due) = self.model.submit_next_due() {
             next_background_due = Some(next_background_due.map_or(submit_due, |d| d.min(submit_due)));
+        }
+        if let Some(room_due) = self.model.room_next_due(now, remote::now_ms()) {
+            next_background_due = Some(next_background_due.map_or(room_due, |d| d.min(room_due)));
         }
         if caret_blinking {
             let caret_due = now + ade_ui::primitives::caret_blink_next_change();

@@ -3,6 +3,8 @@
 //! All session ownership lives in `ade_sessions::SessionManager`.
 //! `TerminalView` holds only per-session viewport/render state (`selection`, `hashes`, `scroll`, `cols`, `rows`).
 
+mod room_bridge;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
@@ -967,6 +969,10 @@ pub struct AppModel {
     /// Messages that wait for a starting agent or an open question. Answering the question goes
     /// through `pending_submits` and passes them.
     queued_submits: HashMap<SessionId, QueuedSubmit>,
+    /// The shared room that is open, if any.
+    room: Option<room_bridge::OpenRoom>,
+    /// Keys the user typed into a terminal and has not sent yet.
+    typed_keys: HashMap<SessionId, room_bridge::TypedKeys>,
     /// Everything guarded typing wrote, per session.
     #[cfg(test)]
     typed_log: std::cell::RefCell<Vec<(SessionId, Vec<u8>)>>,
@@ -1099,6 +1105,8 @@ impl AppModel {
             tui_overlay: false,
             pending_submits: HashMap::new(),
             queued_submits: HashMap::new(),
+            room: None,
+            typed_keys: HashMap::new(),
             #[cfg(test)]
             typed_log: std::cell::RefCell::default(),
             answering_other: HashMap::new(),
@@ -1420,7 +1428,7 @@ impl AppModel {
     /// While the window is hidden a busy Claude session still needs a slow status poll so the
     /// finish sound can play (Codex / agy are covered by terminal output events).
     pub fn needs_hidden_finish_poll(&self) -> bool {
-        self.settings.finish_sound && self.claude_busy
+        (self.settings.finish_sound && self.claude_busy) || self.room_is_open()
     }
 
     /// `true` once per requested sound; the platform shell plays it (keeps the model test-safe).
@@ -2752,6 +2760,7 @@ impl AppModel {
             return false;
         };
         terminal.write(bytes.to_vec());
+        self.note_typed_keys(id, bytes);
         true
     }
 
@@ -3469,7 +3478,8 @@ impl AppModel {
         } else {
             safe.into_bytes()
         };
-        terminal.write(bytes);
+        terminal.write(bytes.clone());
+        self.note_typed_keys(id, &bytes);
         true
     }
 
@@ -7786,7 +7796,7 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    static MODEL_PTY_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static MODEL_PTY_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn ministur_composer_vertical_navigation_kill_line_and_cursor_data() {
@@ -11031,14 +11041,14 @@ mod tests {
     const IDLE: &str = "● Tamam.\n────\n>\n────\n? for shortcuts";
 
     /// An agent session that only shows what the test puts on its screen.
-    struct FakeAgent {
-        model: AppModel,
-        id: SessionId,
-        now: Instant,
+    pub(super) struct FakeAgent {
+        pub(super) model: AppModel,
+        pub(super) id: SessionId,
+        pub(super) now: Instant,
     }
 
     impl FakeAgent {
-        fn new(agent: ProcessAgent) -> Self {
+        pub(super) fn new(agent: ProcessAgent) -> Self {
             let mut model = AppModel::new(Arc::new(|| {}));
             model.settings.view_mode = PersistedViewMode::Ministur;
             model.ui.view_mode = ViewMode::Ministur;
@@ -11059,7 +11069,7 @@ mod tests {
             Self { model, id, now }
         }
 
-        fn show(&mut self, screen: &str) {
+        pub(super) fn show(&mut self, screen: &str) {
             let term = self.model.manager.session(self.id).unwrap().terminal().unwrap().term.clone();
             let mut proc: ade_term::alacritty_terminal::vte::ansi::Processor = Default::default();
             // Real agents keep bracketed paste on, also while they ask something.
@@ -11068,20 +11078,20 @@ mod tests {
         }
 
         /// Lets `ms` pass the way the main loop would see it.
-        fn pass(&mut self, ms: u64) {
+        pub(super) fn pass(&mut self, ms: u64) {
             self.now += Duration::from_millis(ms);
             self.model.set_activity_clock_for_test(Some(self.now));
             self.model.forget_closed_answers(self.now);
             self.model.tick_ministur_submit_if_due(self.now);
         }
 
-        fn send(&mut self, text: &str) {
+        pub(super) fn send(&mut self, text: &str) {
             self.model.ministur_input = text.into();
             self.model.submit_ministur_input();
         }
 
         /// What was typed since the last call, with the paste markers taken off.
-        fn typed(&self) -> Vec<String> {
+        pub(super) fn typed(&self) -> Vec<String> {
             let log = self.model.typed_log.take();
             log.iter()
                 .map(|(_, b)| String::from_utf8_lossy(b).replace("\x1b[200~", "").replace("\x1b[201~", ""))
@@ -11234,6 +11244,49 @@ mod tests {
         save(&model, "3-after");
         assert!(model.typed_log.take().is_empty());
         assert_eq!(model.type_block(id), Some(TypeBlock::Question), "the question is still open");
+        model.manager.terminate_all();
+    }
+
+    /// Shows how an idle agent's terminal behaves, for the room: how often it writes, and how the
+    /// text in its empty input line is drawn. Uses `MINY_GUARD_AGENT` and `MINY_GUARD_CWD`; the
+    /// agent gets no message.
+    #[test]
+    #[ignore = "starts a real agent"]
+    fn idle_agent_probe() {
+        use ade_term::alacritty_terminal::{grid::Dimensions, index::{Column, Line}};
+        let (Ok(program), Ok(cwd)) = (std::env::var("MINY_GUARD_AGENT"), std::env::var("MINY_GUARD_CWD")) else {
+            return;
+        };
+        let agent = match program.as_str() {
+            "claude" => ProcessAgent::Claude,
+            "codex" => ProcessAgent::Codex,
+            _ => ProcessAgent::Agy,
+        };
+        let mut model = AppModel::new(Arc::new(|| {}));
+        let program = if program == "codex" { "codex.cmd".to_owned() } else { program };
+        model.reduce(AppEvent::SpawnCustom { agent, cwd: cwd.into(), program, args: vec![] });
+        let id = model.active_session.expect("session");
+        let count = |m: &AppModel| m.manager.session(id).unwrap().terminal().unwrap().wake_count();
+        let mut last = (count(&model), 0);
+        for tick in 0..350 {
+            std::thread::sleep(Duration::from_millis(100));
+            let now = count(&model);
+            if now != last.0 {
+                println!("{:>5} ms: {} writes after {} ms, {:?}", tick * 100, now - last.0, (tick - last.1) * 100, model.type_block(id));
+                last = (now, tick);
+            }
+        }
+        println!("{}", live_screen(model.manager.session(id).unwrap()));
+        let term = model.manager.session(id).unwrap().terminal().unwrap().term.clone();
+        let term = term.lock();
+        for line in 0..term.grid().screen_lines() {
+            let row = &term.grid()[Line(line as i32)];
+            if matches!(row[Column(0)].c, '❯' | '›' | '>') {
+                let cells: Vec<_> = (0..14).map(|c| &row[Column(c)]).map(|c| (c.c, c.flags, c.fg)).collect();
+                println!("line {line}: {cells:?}");
+            }
+        }
+        drop(term);
         model.manager.terminate_all();
     }
 

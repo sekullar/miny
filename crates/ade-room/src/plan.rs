@@ -5,8 +5,9 @@ use std::collections::BTreeSet;
 use crate::room::Room;
 use crate::seat::{PersonId, RoomError, SeatId};
 
-/// Maximum byte length of a plan body (64 KiB).
-pub const MAX_PLAN_BODY_BYTES: usize = 64 * 1024;
+/// Maximum byte length of a plan body. An agent reads it in one tool result, which some agents cut
+/// when it is long.
+pub const MAX_PLAN_BODY_BYTES: usize = 24 * 1024;
 /// Maximum number of tasks allowed in a single plan version.
 pub const MAX_PLAN_TASKS: usize = 100;
 /// Maximum length of a task title in Unicode scalar values.
@@ -261,6 +262,18 @@ impl Room {
     /// later has to approve it before others can have their agents work on it.
     pub(crate) fn plan_binds(&self, owner: PersonId) -> bool {
         self.plan_approved() && self.approvals.contains(&owner)
+    }
+
+    /// People whose approval the current plan still needs.
+    pub fn plan_waits_for(&self) -> Vec<PersonId> {
+        match self.plan {
+            Some(_) => self
+                .required_approvers
+                .difference(&self.approvals)
+                .copied()
+                .collect(),
+            None => Vec::new(),
+        }
     }
 
     /// Sets or updates the shared project card.
@@ -773,10 +786,9 @@ mod tests {
     fn plan_and_project_input_limits_return_too_long() {
         let mut f = setup();
 
-        // Plan body: 64 KiB ok, +1 TooLong.
-        let ok_body = "x".repeat(64 * 1024);
+        let ok_body = "x".repeat(MAX_PLAN_BODY_BYTES);
         assert!(f.room.propose_plan(f.sen_seat, &ok_body, vec![]).is_ok());
-        let big_body = "x".repeat(64 * 1024 + 1);
+        let big_body = "x".repeat(MAX_PLAN_BODY_BYTES + 1);
         assert_eq!(
             f.room.propose_plan(f.sen_seat, &big_body, vec![]),
             Err(RoomError::TooLong)

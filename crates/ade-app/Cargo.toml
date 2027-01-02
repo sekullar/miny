@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 ade-core = { path = "../ade-core" }
 ade-remote = { path = "../ade-remote" }
+ade-room = { path = "../ade-room" }
 ade-sessions = { path = "../ade-sessions" }
 ade-state = { path = "../ade-state" }
 ade-term = { path = "../ade-term" }

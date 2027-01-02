@@ -24,6 +24,7 @@ version = "0.1.9-7"
 dependencies = [
  "ade-core",
  "ade-remote",
+ "ade-room",
  "ade-sessions",
  "ade-state",
  "ade-term",

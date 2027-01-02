@@ -24,8 +24,9 @@ pub const MAX_LOG_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_LOG_MESSAGES: usize = 20_000;
 /// Maximum number of messages returned by a single [`Room::read`] call.
 pub const MAX_READ_MESSAGES: usize = 200;
-/// Maximum total message text bytes returned by a single [`Room::read`] call (64 KiB).
-pub const MAX_READ_BYTES: usize = 64 * 1024;
+/// Maximum total message text bytes returned by a single [`Room::read`] call. Some agents cut long
+/// tool results.
+pub const MAX_READ_BYTES: usize = 24 * 1024;
 /// Quiet duration in milliseconds before a [`WriteMode::Free`] agent wakes after human messages.
 pub const QUIET_MS: u64 = 8_000;
 /// Maximum consecutive agent messages without a human message before pausing agent wakes.
@@ -559,6 +560,33 @@ impl Room {
         })
     }
 
+    /// Last message of a wake `seat` was given and has not read to the end.
+    pub fn unread_wake(&self, seat: SeatId) -> Option<u64> {
+        let cursor = self.seat(seat)?.cursor;
+        let upto = self.runtime.get(&seat)?.granted_upto;
+        let waiting = self.between(cursor, upto).iter().any(|m| !m.withdrawn);
+        waiting.then_some(upto)
+    }
+
+    /// When the free agents may be woken for what people wrote, if they are waiting for quiet.
+    pub fn quiet_at(&self) -> Option<u64> {
+        let waiting = self.seats.iter().any(|s| {
+            let granted = self.runtime.get(&s.id).map_or(0, |rt| rt.granted_upto);
+            matches!(s.kind, SeatKind::Agent(_))
+                && s.mode == WriteMode::Free
+                && self.last_human_seq > s.cursor.max(granted)
+        });
+        let since = self.quiet_since_ms.filter(|_| waiting)?;
+        Some(since.saturating_add(QUIET_MS))
+    }
+
+    /// Whether `person` has answered the opening permissions screen.
+    pub fn permissions_confirmed(&self, person: PersonId) -> bool {
+        self.people
+            .get(&person)
+            .is_some_and(|p| p.permissions_confirmed)
+    }
+
     /// Returns up to `count` most recent messages without moving any cursor.
     pub fn recent(&self, count: usize) -> &[Message] {
         let start = self.messages.len().saturating_sub(count);
@@ -1030,7 +1058,7 @@ mod tests {
     }
 
     #[test]
-    fn pages_hold_200_messages_or_64_kib() {
+    fn pages_are_limited_by_count_and_size() {
         let mut f = setup();
 
         // 201 short messages, last one tags Bıdık.
@@ -1040,30 +1068,34 @@ mod tests {
         f.room.post(f.sen_seat, "@Bıdık son", 201).unwrap();
         assert_eq!(f.room.poll_wakes(201).len(), 1);
 
+        assert_eq!(f.room.unread_wake(f.bidik), Some(201));
         let p1 = f.room.read(f.bidik).unwrap();
         assert_eq!(p1.messages.len(), 200);
+        assert_eq!(f.room.unread_wake(f.bidik), Some(201));
         assert!(p1.more);
         let p2 = f.room.read(f.bidik).unwrap();
         assert_eq!(p2.messages.len(), 1);
         assert!(!p2.more);
+        assert_eq!(f.room.unread_wake(f.bidik), None);
         let p3 = f.room.read(f.bidik).unwrap();
         assert!(p3.messages.is_empty());
         assert!(!p3.more);
 
-        // 5 x 16 KiB messages; first page holds <= 65_536 bytes + more.
+        // Four of these five messages fill a page.
         let mut f2 = setup();
-        let big = "a".repeat(16_384);
+        let quarter = MAX_READ_BYTES / 4;
+        let big = "a".repeat(quarter);
         for i in 1..=4 {
             f2.room.post(f2.sen_seat, &big, i).unwrap();
         }
-        let tagged_big = format!("@Jöle {}", "b".repeat(16_384 - 7));
-        assert_eq!(tagged_big.len(), 16_384);
+        let tagged_big = format!("@Jöle {}", "b".repeat(quarter - 7));
+        assert_eq!(tagged_big.len(), quarter);
         f2.room.post(f2.sen_seat, &tagged_big, 5).unwrap();
         assert_eq!(f2.room.poll_wakes(5).len(), 1);
 
         let b1 = f2.room.read(f2.jole).unwrap();
         let bytes1: usize = b1.messages.iter().map(|m| m.text.len()).sum();
-        assert!(bytes1 <= 65_536);
+        assert!(bytes1 <= MAX_READ_BYTES);
         assert_eq!(b1.messages.len(), 4);
         assert!(b1.more);
 
@@ -1077,12 +1109,16 @@ mod tests {
         let mut f = setup();
         f.room.set_mode(f.sen, f.bidik, WriteMode::Free).unwrap();
 
+        assert_eq!(f.room.quiet_at(), None);
         f.room.post(f.sen_seat, "selam", 50_000).unwrap();
+        assert_eq!(f.room.quiet_at(), Some(58_000));
         assert!(f.room.poll_wakes(10_000).is_empty());
+        assert_eq!(f.room.quiet_at(), Some(18_000));
         assert!(f.room.poll_wakes(17_999).is_empty());
         let wakes = f.room.poll_wakes(18_000);
         assert_eq!(wakes.len(), 1);
         assert_eq!(wakes[0].seat, f.bidik);
+        assert_eq!(f.room.quiet_at(), None);
     }
 
     #[test]

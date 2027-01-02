@@ -21,7 +21,7 @@ pub use state::{
     PersistedQuotaWindow, PersistedSession, PersistedViewMode, RAM_THRESHOLD_OPTIONS_MB,
     RecentSession, SCROLL_SPEED_OPTIONS_PCT, STATE_SCHEMA_VERSION, StateError, StateLoadOutcome,
     StateSaver, WindowPlacement, default_state_path, deserialize_state, load_state,
-    save_state_atomic, serialize_state,
+    save_state_atomic, serialize_state, write_atomic,
 };
 
 #[cfg(test)]
