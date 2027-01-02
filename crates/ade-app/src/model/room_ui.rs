@@ -8,7 +8,7 @@ use std::{
 };
 
 use ade_room::{AgentKind, AgentPermissions, SeatId, SeatKind, WriteMode};
-use ade_sessions::{AgentKind as ProcessAgent, SessionId, SessionState};
+use ade_sessions::{AgentKind as ProcessAgent, RoomLaunch, SessionId, SessionState};
 use ade_ui::{
     AgentKind as UiAgent, Confirm, HitTarget, MainContent, SpringState, Toast, ToastTone,
     room::{
@@ -480,7 +480,7 @@ impl AppModel {
         &mut self,
         kind: AgentKind,
         folder: PathBuf,
-        _resume: Option<String>,
+        resume: Option<String>,
     ) -> Result<SessionId, String> {
         if !folder.is_dir() {
             return Err(format!("Klasör bulunamadı: {}", folder.display()));
@@ -488,21 +488,28 @@ impl AppModel {
         // The agent asks for its tools as soon as it starts, so its key is there first.
         let session = self.manager.next_session_id();
         let key_file = self.room_ui.make_key(session)?;
-        let started = self.spawn_room_agent(kind, folder, &key_file);
+        let started = self.spawn_room_agent(process_kind(kind), folder, resume, &key_file);
         if started.as_ref().ok() != Some(&session) {
             self.room_ui.drop_key(session);
         }
         started
     }
 
-    fn spawn_room_agent(&mut self, kind: AgentKind, folder: PathBuf, _key_file: &Path) -> Result<SessionId, String> {
+    fn spawn_room_agent(
+        &mut self,
+        agent: ProcessAgent,
+        folder: PathBuf,
+        resume: Option<String>,
+        key_file: &Path,
+    ) -> Result<SessionId, String> {
         #[cfg(test)]
         if let Some((program, args)) = self.room_ui.fake_agent.clone() {
             let args = args.into_iter().map(Into::into).collect();
-            return self.manager.spawn_fake_with_config(process_kind(kind), folder, program, args, self.terminal_config());
+            return self.manager.spawn_fake_with_config(agent, folder, program, args, self.terminal_config());
         }
-        let _ = (process_kind(kind), folder);
-        Err("Oda bağlantısı hazır değil.".to_owned())
+        let bridge = ade_sessions::resolve_room_bin().ok_or("miny-room programı Miny'nin yanında bulunamadı.")?;
+        let launch = RoomLaunch::prepare(agent, &folder, &bridge, key_file, &ade_state::default_mcp_temp_dir())?;
+        self.manager.spawn_in_room(agent, folder, resume, launch, self.terminal_config())
     }
 
     /// Answers the tool calls that came in since the last time.

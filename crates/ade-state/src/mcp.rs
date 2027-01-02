@@ -1129,6 +1129,11 @@ pub(crate) fn current_process_start_time() -> Option<SystemTime> {
     None
 }
 
+/// Whether process `pid` is known to be gone. Always `false` where this cannot be told.
+pub fn process_has_ended(pid: u32) -> bool {
+    cfg!(windows) && query_process_status(pid) == ProcessStatus::Dead
+}
+
 #[cfg(windows)]
 pub(crate) fn query_process_status(pid: u32) -> ProcessStatus {
     use std::ffi::c_void;

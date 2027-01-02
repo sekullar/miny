@@ -99,6 +99,13 @@ impl RoomLink {
         timeouts: Timeouts,
     ) -> io::Result<RoomLink> {
         fs::create_dir_all(&dir)?;
+        // Done before the first key is made: an agy plugin left by a crash counts as in use as long as
+        // its key file is there.
+        for (pid, path) in foreign_key_files(&dir) {
+            if ade_state::process_has_ended(pid) {
+                let _ = fs::remove_file(path);
+            }
+        }
         let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
         let port = listener.local_addr()?.port();
 
@@ -404,29 +411,22 @@ fn lookup_session(entries: &[KeyEntry], candidate: &[u8; 32]) -> Option<SessionI
     found.then_some(session)
 }
 
+/// The key files of other processes in `dir`.
+fn foreign_key_files(dir: &Path) -> Vec<(u32, PathBuf)> {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    entries
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|entry| Some((parse_key_filename_pid(entry.file_name().to_str()?)?, entry.path())))
+        .filter(|(pid, _)| *pid != std::process::id())
+        .collect()
+}
+
+/// Removes key files nobody answers for. Their process number may belong to another program by now.
 fn sweep_dead_key_files(dir: &Path, probe_timeout: Duration, shutdown: &AtomicBool) {
-    let own_pid = std::process::id();
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
+    for (_, path) in foreign_key_files(dir) {
         if shutdown.load(Ordering::Acquire) {
             return;
         }
-        if !entry.file_type().is_ok_and(|t| t.is_file()) {
-            continue;
-        }
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        let Some(pid) = parse_key_filename_pid(name_str) else {
-            continue;
-        };
-        if pid == own_pid {
-            continue;
-        }
-        let path = entry.path();
         let alive = read_port_from_key_file(&path).is_some_and(|port| {
             let addr = SocketAddr::from(([127, 0, 0, 1], port));
             TcpStream::connect_timeout(&addr, probe_timeout).is_ok()
@@ -508,6 +508,7 @@ mod tests {
     use std::{
         collections::VecDeque,
         io::{BufRead, BufReader, Cursor},
+        process::{Command, Stdio},
         sync::Condvar,
     };
 
@@ -1172,8 +1173,12 @@ mod tests {
         let live_port = live_listener.local_addr().unwrap().port();
 
         let own_pid = std::process::id();
-        let other_pid_1 = own_pid.wrapping_add(100_000).max(1);
-        let other_pid_2 = own_pid.wrapping_add(100_001).max(2);
+        // Other programs that run as long as this test.
+        let (program, args): (_, &[&str]) =
+            if cfg!(windows) { ("ping", &["-n", "60", "127.0.0.1"]) } else { ("sleep", &["60"]) };
+        let start = || Command::new(program).args(args).stdout(Stdio::null()).spawn().unwrap();
+        let mut others = [start(), start()];
+        let [other_pid_1, other_pid_2] = [others[0].id(), others[1].id()];
 
         let own_file = dir.path().join(format!("{own_pid}-s99.json"));
         let foreign_dead = dir.path().join(format!("{other_pid_1}-s1.json"));
@@ -1221,6 +1226,26 @@ mod tests {
         assert!(unrelated_2.exists(), "non-matching pid file must stay");
         assert!(unrelated_3.exists(), "non-matching session file must stay");
         drop(live_listener);
+        for other in &mut others {
+            let _ = other.kill();
+            let _ = other.wait();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn keys_of_a_crash_are_gone_before_the_first_new_key() {
+        let dir = GuardDir::new("crash");
+        let mut ended = Command::new("cmd").args(["/C", "exit"]).spawn().unwrap();
+        ended.wait().unwrap();
+        // Even if another program listens on that port now.
+        let other = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let port = other.local_addr().unwrap().port();
+        let file = dir.path().join(format!("{}-s1.json", ended.id()));
+        fs::write(&file, format!(r#"{{"v":1,"port":{port},"key":"{}"}}"#, "e".repeat(64))).unwrap();
+        drop(ended);
+        let _link = RoomLink::start(dir.path().to_path_buf(), Arc::new(|_| {})).unwrap();
+        assert!(!file.exists());
     }
 
     #[test]
