@@ -51,6 +51,7 @@ use crate::folder_path::{
     validate_folder_path,
 };
 use crate::folder_picker::FolderPickOutcome;
+use crate::type_guard::TypeBlock;
 use crate::usage_bridge::{
     agy_popover_equal, concise_agy_error_label, persisted_quota_cache_to_usage, quota_states_equal,
     usage_to_agy_popover, usage_to_claude_popover, usage_to_codex_popover,
@@ -792,15 +793,20 @@ const WORKING_HOLD: Duration = Duration::from_millis(2500);
 pub const MINISTUR_SUBMIT_CR_DELAY: Duration = Duration::from_millis(75);
 /// Maximum time a queued Ministür message waits for a freshly-launched TUI to become ready.
 pub const MINISTUR_READY_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long an agent must look ready before a waiting message is typed: a starting agent may still
+/// ask something, and an open menu is redrawn in parts.
+const READY_SETTLE: Duration = Duration::from_millis(250);
+/// How often an open question is looked at again when the terminal stays quiet.
+const QUESTION_RECHECK: Duration = Duration::from_secs(1);
+/// Answer option in the composer bar that takes a waiting message back.
+const CANCEL_QUEUED_LABEL: &str = "Göndermekten vazgeç";
 
 #[derive(Clone, Debug)]
 enum PendingSubmit {
-    WaitingForReady {
-        text: String,
-        queued_at: Instant,
-    },
     WaitingForCr {
         send_cr_at: Instant,
+        /// Keep the Enter back while a question is open. Off when it is the answer itself.
+        hold: bool,
     },
     /// A free-text menu option was picked: type the answer once its input box has opened, then CR.
     TypeAnswer {
@@ -814,6 +820,19 @@ enum PendingSubmit {
     },
 }
 
+/// A message that waits until its agent can take it.
+#[derive(Clone, Debug)]
+struct QueuedSubmit {
+    /// `None`: the text already stands in the agent's input line, only Enter is missing.
+    text: Option<String>,
+    why: TypeBlock,
+    /// Start of the current reason; starting up has a time limit, an open question has none.
+    since: Instant,
+    /// When the reason was first seen gone.
+    clear_since: Option<Instant>,
+    next_check: Instant,
+}
+
 #[derive(Clone, Debug)]
 struct SessionActivity {
     last_snapshot_hash: u64,
@@ -823,6 +842,14 @@ struct SessionActivity {
     last_live_at: Option<Instant>,
     /// Last spinner label read from Claude's screen (kept while the row is held).
     last_working_label: Option<String>,
+}
+
+/// What the agent shows now, whatever part of its output the user is looking at.
+fn live_screen(session: &ade_sessions::ManagedSession) -> String {
+    session
+        .terminal()
+        .map(|t| crate::type_guard::live_screen_text(&t.term.lock()))
+        .unwrap_or_default()
 }
 
 fn hash_str(text: &str) -> u64 {
@@ -937,9 +964,16 @@ pub struct AppModel {
     tui_overlay: bool,
     /// Per-session staged Ministür / paste+CR submissions (bracketed paste -> delay -> separate `\r`).
     pending_submits: HashMap<SessionId, PendingSubmit>,
+    /// Messages that wait for a starting agent or an open question. Answering the question goes
+    /// through `pending_submits` and passes them.
+    queued_submits: HashMap<SessionId, QueuedSubmit>,
+    /// Everything guarded typing wrote, per session.
+    #[cfg(test)]
+    typed_log: std::cell::RefCell<Vec<(SessionId, Vec<u8>)>>,
     /// Sessions whose free-text menu option was picked from Ministür: the next composer message
-    /// is typed straight into that input box instead of waiting for an idle prompt.
-    answering_other: HashSet<SessionId>,
+    /// is typed straight into that input box instead of waiting for an idle prompt. Holds when that
+    /// question was first seen gone.
+    answering_other: HashMap<SessionId, Option<Instant>>,
     /// Timestamp of the last bracketed paste per session (prevents immediate Code-view Enter merging).
     last_paste_at: HashMap<SessionId, Instant>,
     /// Configurable delay between paste payload and separate `\r` write.
@@ -1064,7 +1098,10 @@ impl AppModel {
             pending_remote: None,
             tui_overlay: false,
             pending_submits: HashMap::new(),
-            answering_other: HashSet::new(),
+            queued_submits: HashMap::new(),
+            #[cfg(test)]
+            typed_log: std::cell::RefCell::default(),
+            answering_other: HashMap::new(),
             last_paste_at: HashMap::new(),
             submit_cr_delay: MINISTUR_SUBMIT_CR_DELAY,
             #[cfg(test)]
@@ -2744,14 +2781,17 @@ impl AppModel {
         let mut earliest: Option<Instant> = None;
         for pending in self.pending_submits.values() {
             let due = match pending {
-                PendingSubmit::WaitingForCr { send_cr_at } => *send_cr_at,
+                PendingSubmit::WaitingForCr { send_cr_at, .. } => *send_cr_at,
                 PendingSubmit::TypeAnswer { type_at, .. } => *type_at,
                 PendingSubmit::Keys { next_at, .. } => *next_at,
-                PendingSubmit::WaitingForReady { queued_at, .. } => {
-                    *queued_at + MINISTUR_READY_WAIT_TIMEOUT
-                }
             };
             earliest = Some(earliest.map_or(due, |e| e.min(due)));
+        }
+        for (id, queued) in &self.queued_submits {
+            if !self.pending_submits.contains_key(id) {
+                let due = queued.next_check;
+                earliest = Some(earliest.map_or(due, |e| e.min(due)));
+            }
         }
         earliest
     }
@@ -2850,12 +2890,7 @@ impl AppModel {
     /// What a paired phone sees of one session (Claude transcript, or the terminal text).
     fn remote_snapshot(&mut self, ui_id: &str, max_bytes: usize) -> Option<ade_remote::json::Value> {
         let sid = SessionId::parse_ui_id(ui_id)?;
-        let waiting = self
-            .ui
-            .sessions
-            .iter()
-            .find(|e| e.id == ui_id)
-            .is_some_and(|e| e.status == SessionStatus::WaitingApproval);
+        let waiting = self.waits_for_approval(ui_id);
         let (agent, root_pid) = {
             let session = self.manager.session(sid)?;
             (session.info.agent, session.root_pid())
@@ -2912,32 +2947,12 @@ impl AppModel {
         if !session.info.tab_open || session.info.state != SessionState::Running || session.terminal().is_none() {
             return Err(fail("session is not running"));
         }
-        if self.pending_submits.contains_key(&sid) {
+        if self.pending_submits.contains_key(&sid) || self.queued_submits.contains_key(&sid) {
             return Err(fail("previous message is still being delivered"));
         }
-        let raw_text = crate::ministur_parse::read_terminal_grid_text(session);
-        let bracketed_mode = session
-            .terminal()
-            .is_some_and(|t| t.term.lock().mode().contains(TermMode::BRACKETED_PASTE));
-        let readiness = crate::ministur_parse::detect_tui_readiness(session.info.agent, &raw_text, bracketed_mode);
-        match readiness {
-            crate::ministur_parse::TuiReadiness::Ready => {
-                if !Self::write_bracketed_payload(session, text) {
-                    return Err(fail("session is not ready"));
-                }
-                self.pending_submits.insert(
-                    sid,
-                    PendingSubmit::WaitingForCr { send_cr_at: now + self.submit_cr_delay },
-                );
-            }
-            _ => {
-                self.pending_submits.insert(
-                    sid,
-                    PendingSubmit::WaitingForReady { text: text.to_owned(), queued_at: now },
-                );
-            }
-        }
-        Ok(())
+        self.deliver(sid, text.to_owned(), false, now)
+            .map(|_| ())
+            .map_err(|_| fail("session is not ready"))
     }
 
     /// Answer the permission card a session is waiting on (same keys as the Ministür buttons).
@@ -2972,7 +2987,7 @@ impl AppModel {
             .session(sid)
             .filter(|s| s.info.tab_open && s.info.state == SessionState::Running)
             .ok_or_else(|| fail("session is not running"))?;
-        let screen = crate::ministur_parse::read_terminal_grid_text(session);
+        let screen = live_screen(session);
         let prompt = crate::prompt_screen::parse_choice_prompt(&screen).ok_or_else(|| fail("no question is waiting"))?;
         let option = prompt
             .options
@@ -3034,7 +3049,7 @@ impl AppModel {
         let terminal = session.terminal().ok_or_else(|| RemoteError::new(ErrorCode::BadRequest, "session is not running"))?;
         // A numbered menu on screen is answered with its real digits (the options differ between
         // prompts); only without one fall back to the classic y/a/n keys.
-        let screen = crate::ministur_parse::read_terminal_grid_text(session);
+        let screen = live_screen(session);
         if let Some(prompt) = crate::prompt_screen::parse_choice_prompt(&screen) {
             let pick = match decision {
                 Decision::Allow => prompt.options.first(),
@@ -3056,34 +3071,214 @@ impl AppModel {
         terminal.write(keys.to_vec());
         Ok(())
     }
-    fn write_bracketed_payload(session: &ade_sessions::ManagedSession, text: &str) -> bool {
-        let Some(terminal) = session.terminal() else {
+    /// Writes `bytes` to the terminal of `id`, if it has an open one.
+    fn type_into(&self, id: SessionId, bytes: Vec<u8>) -> bool {
+        let session = self.manager.session(id).filter(|s| s.info.tab_open);
+        let Some(terminal) = session.and_then(|s| s.terminal()) else {
             return false;
         };
-        let is_agent = matches!(
-            session.info.agent,
-            ProcessAgent::Claude | ProcessAgent::Codex | ProcessAgent::Agy
-        );
-        let bracketed = is_agent
-            || terminal
-                .term
-                .lock()
-                .mode()
-                .contains(TermMode::BRACKETED_PASTE);
+        #[cfg(test)]
+        self.typed_log.borrow_mut().push((id, bytes.clone()));
+        terminal.write(bytes);
+        true
+    }
+
+    /// Types `text` as one paste, so that no line of it is sent on its own.
+    fn paste_text(&self, id: SessionId, text: &str) -> bool {
+        let Some(session) = self.manager.session(id) else {
+            return false;
+        };
+        let bracketed = session.info.agent != ProcessAgent::Shell
+            || session
+                .terminal()
+                .is_some_and(|t| t.term.lock().mode().contains(TermMode::BRACKETED_PASTE));
         let safe = sanitize_paste_text(text);
         let bytes = if bracketed {
             format!("\x1b[200~{safe}\x1b[201~").into_bytes()
         } else {
             safe.into_bytes()
         };
-        terminal.write(bytes);
-        true
+        self.type_into(id, bytes)
+    }
+
+    /// Whether the agent itself reports that it waits for the user.
+    fn waits_for_approval(&self, ui_id: &str) -> bool {
+        let mut sessions = self.ui.sessions.iter();
+        sessions.any(|e| e.id == ui_id && e.status == SessionStatus::WaitingApproval)
+    }
+
+    /// Why nothing may be typed into `id` now.
+    fn type_block(&self, id: SessionId) -> Option<TypeBlock> {
+        let session = self.manager.session(id)?;
+        let mode = *session.terminal()?.term.lock().mode();
+        crate::type_guard::blocked(
+            session.info.agent,
+            &live_screen(session),
+            mode.contains(TermMode::BRACKETED_PASTE),
+            self.waits_for_approval(&id.as_ui_id()),
+            false,
+        )
+    }
+
+    /// Types `text` into the agent's input line and lets a separate Enter follow, or queues it while
+    /// the agent cannot take it and returns why. `answering`: the text answers the open question.
+    /// Gives the text back when there is no terminal to type into.
+    fn deliver(
+        &mut self,
+        id: SessionId,
+        text: String,
+        answering: bool,
+        now: Instant,
+    ) -> Result<Option<TypeBlock>, String> {
+        let why = if answering { None } else { self.type_block(id) };
+        if let Some(why) = why {
+            self.queue_submit(id, Some(text), why, now);
+            return Ok(Some(why));
+        }
+        if !self.paste_text(id, &text) {
+            return Err(text);
+        }
+        self.pending_submits.insert(
+            id,
+            PendingSubmit::WaitingForCr { send_cr_at: now + self.submit_cr_delay, hold: !answering },
+        );
+        Ok(None)
+    }
+
+    /// Ends "type the answer" once its question is gone, so that the next question does not get it.
+    fn forget_closed_answers(&mut self, now: Instant) {
+        if self.answering_other.is_empty() {
+            return;
+        }
+        let mut answers = std::mem::take(&mut self.answering_other);
+        answers.retain(|id, gone_since| {
+            let open = self.type_block(*id) == Some(TypeBlock::Question);
+            if gone_since.is_some_and(|t| now.saturating_duration_since(t) >= READY_SETTLE) {
+                return false;
+            }
+            *gone_since = if open { None } else { gone_since.or(Some(now)) };
+            true
+        });
+        self.answering_other = answers;
+    }
+
+    fn queue_submit(&mut self, id: SessionId, text: Option<String>, why: TypeBlock, now: Instant) {
+        let next_check = now
+            + match why {
+                TypeBlock::Starting => MINISTUR_READY_WAIT_TIMEOUT,
+                TypeBlock::Question | TypeBlock::UserDraft => QUESTION_RECHECK,
+            };
+        self.queued_submits
+            .insert(id, QueuedSubmit { text, why, since: now, clear_since: None, next_check });
+    }
+
+    /// Puts an undelivered message back into the composer, in front of a newer draft.
+    fn give_back(&mut self, id: SessionId, text: Option<String>) {
+        let Some(text) = text.filter(|_| self.active_session == Some(id)) else {
+            return;
+        };
+        if self.ministur_input.is_empty() {
+            self.ministur_input = text;
+        } else {
+            self.ministur_input = format!("{text}\n{}", self.ministur_input);
+        }
+        self.ministur_cursor = self.ministur_input.len();
+        self.ministur_selection_anchor = None;
+    }
+
+    /// Takes back the message that waits for `id`.
+    fn cancel_queued(&mut self, id: SessionId) {
+        let Some(queued) = self.queued_submits.remove(&id) else {
+            return;
+        };
+        if queued.text.is_none() {
+            self.ui.toast = Some(Toast {
+                title: "Gönderilmedi".into(),
+                body: Some("Mesaj ajanın giriş satırında duruyor; Code görünümünden silebilirsin.".into()),
+                tone: ToastTone::Info,
+            });
+        }
+        self.give_back(id, queued.text);
+    }
+
+    /// Looks at the waiting message of `id` again. Returns whether something changed.
+    fn tick_queued(&mut self, id: SessionId, now: Instant) -> bool {
+        if self.pending_submits.contains_key(&id) {
+            return false;
+        }
+        let Some(queued) = self.queued_submits.get(&id).cloned() else {
+            return false;
+        };
+        let warn = |title: &str, body: &str| {
+            Some(Toast { title: title.into(), body: Some(body.into()), tone: ToastTone::Warning })
+        };
+        let running = self
+            .manager
+            .session(id)
+            .is_some_and(|s| s.info.state == SessionState::Running && s.terminal().is_some());
+        if !running {
+            self.queued_submits.remove(&id);
+            self.give_back(id, queued.text);
+            self.ui.toast = warn(
+                "Mesaj gönderilemedi",
+                "Oturum hazır olmadan kapandı; mesajınız giriş kutusunda korundu.",
+            );
+            return true;
+        }
+        let why = self.type_block(id);
+        if why.is_none() {
+            let clear_since = queued.clear_since.unwrap_or(now);
+            if now < clear_since + READY_SETTLE {
+                if let Some(entry) = self.queued_submits.get_mut(&id) {
+                    entry.clear_since = Some(clear_since);
+                    entry.next_check = clear_since + READY_SETTLE;
+                }
+                return false;
+            }
+            self.queued_submits.remove(&id);
+            // The question is over, whether it got a typed answer or not.
+            self.answering_other.remove(&id);
+            match queued.text {
+                Some(text) => {
+                    if let Err(text) = self.deliver(id, text, false, now) {
+                        self.give_back(id, Some(text));
+                    }
+                }
+                None => {
+                    self.type_into(id, vec![b'\r']);
+                }
+            }
+            return true;
+        }
+        if let Some(why) = why.filter(|why| *why != queued.why) {
+            self.queue_submit(id, queued.text, why, now);
+            return true;
+        }
+        if queued.why == TypeBlock::Starting
+            && now.saturating_duration_since(queued.since) >= MINISTUR_READY_WAIT_TIMEOUT
+        {
+            self.queued_submits.remove(&id);
+            self.give_back(id, queued.text);
+            self.ui.toast = warn(
+                "Oturum hazır değil",
+                "Mesaj zamanında iletilemedi ve giriş kutusunda korundu. Code görünümünü kontrol edin.",
+            );
+            return true;
+        }
+        if let Some(entry) = self.queued_submits.get_mut(&id) {
+            entry.clear_since = None;
+            entry.next_check = match entry.why {
+                TypeBlock::Starting => entry.since + MINISTUR_READY_WAIT_TIMEOUT,
+                TypeBlock::Question | TypeBlock::UserDraft => now + QUESTION_RECHECK,
+            };
+        }
+        false
     }
 
     /// Stage a Ministür message for reliable delivery:
     /// 1. If the session is dead/unavailable, preserve `ministur_input` and show a warning toast.
-    /// 2. If the agent TUI is still booting or on a trust prompt, queue the message and surface a
-    ///    clear status notice until ready (or restore draft on timeout).
+    /// 2. If the agent is still booting or asks something, queue the message and say so until it can
+    ///    take it (or restore the draft when it never gets ready).
     /// 3. Once ready, send the message body wrapped in bracketed paste (`ESC[200~…ESC[201~`),
     ///    then send `\r` in a SEPARATE write after `submit_cr_delay` (default 75 ms).
     pub fn submit_ministur_input(&mut self) -> DamageKind {
@@ -3120,7 +3315,13 @@ impl AppModel {
 
         // A previous message is still being delivered (waiting for the TUI or for the delayed
         // Enter): never overwrite it. The new draft stays in the input box.
-        if self.pending_submits.contains_key(&id) {
+        let now = self.activity_now();
+        let agent = session.info.agent;
+        self.forget_closed_answers(now);
+        let answering = self.answering_other.contains_key(&id);
+        if self.pending_submits.contains_key(&id)
+            || (self.queued_submits.contains_key(&id) && !answering)
+        {
             self.ui.toast = Some(Toast {
                 title: "Önceki mesaj gönderiliyor".into(),
                 body: Some("Bir an bekle, sonra tekrar Enter'a bas; mesajın kutuda duruyor.".into()),
@@ -3128,18 +3329,6 @@ impl AppModel {
             });
             return DamageKind::Chrome;
         }
-
-        let now = self.activity_now();
-        let agent = session.info.agent;
-        let raw_text = crate::ministur_parse::read_terminal_grid_text(session);
-        let bracketed_mode = session
-            .terminal()
-            .is_some_and(|t| t.term.lock().mode().contains(TermMode::BRACKETED_PASTE));
-        let readiness = if self.answering_other.remove(&id) {
-            crate::ministur_parse::TuiReadiness::Ready
-        } else {
-            crate::ministur_parse::detect_tui_readiness(agent, &raw_text, bracketed_mode)
-        };
 
         let typed = std::mem::take(&mut self.ministur_input);
         self.ministur_cursor = 0;
@@ -3154,51 +3343,25 @@ impl AppModel {
             parts.push(typed.clone());
         }
         let payload = parts.join(" ");
-        match readiness {
-            crate::ministur_parse::TuiReadiness::Ready => {
-                if Self::write_bracketed_payload(session, &payload) {
-                    self.pending_submits.insert(
-                        id,
-                        PendingSubmit::WaitingForCr {
-                            send_cr_at: now + self.submit_cr_delay,
-                        },
-                    );
-                } else {
-                    self.ministur_input = typed;
-                    self.ministur_cursor = self.ministur_input.len();
-                    self.ministur_selection_anchor = None;
-                    self.ministur_attachments = attachments;
-                    self.ui.toast = Some(Toast {
-                        title: "Mesaj gönderilemedi".into(),
-                        body: Some("Terminal yazma kanalı hazır değil; mesaj korundu.".into()),
-                        tone: ToastTone::Warning,
-                    });
-                }
-            }
-            crate::ministur_parse::TuiReadiness::Loading => {
-                self.pending_submits.insert(
-                    id,
-                    PendingSubmit::WaitingForReady {
-                        text: payload,
-                        queued_at: now,
-                    },
-                );
-            }
-            crate::ministur_parse::TuiReadiness::TrustPrompt => {
-                self.pending_submits.insert(
-                    id,
-                    PendingSubmit::WaitingForReady {
-                        text: payload,
-                        queued_at: now,
-                    },
-                );
+        self.answering_other.remove(&id);
+        match self.deliver(id, payload, answering, now) {
+            Ok(Some(TypeBlock::Question)) => {
                 self.ui.toast = Some(Toast {
-                    title: "Oturum hazır değil, bekleniyor".into(),
-                    body: Some(
-                        "Güven/başlangıç ekranı algılandı. Code görünümünden onaylayınca mesajınız gönderilir."
-                            .into(),
-                    ),
+                    title: "Ajan bir soru soruyor".into(),
+                    body: Some("Soruyu yanıtlayınca mesajın gönderilecek.".into()),
                     tone: ToastTone::Info,
+                });
+            }
+            Ok(_) => {}
+            Err(_) => {
+                self.ministur_input = typed;
+                self.ministur_cursor = self.ministur_input.len();
+                self.ministur_selection_anchor = None;
+                self.ministur_attachments = attachments;
+                self.ui.toast = Some(Toast {
+                    title: "Mesaj gönderilemedi".into(),
+                    body: Some("Terminal yazma kanalı hazır değil; mesaj korundu.".into()),
+                    tone: ToastTone::Warning,
                 });
             }
         }
@@ -3209,7 +3372,7 @@ impl AppModel {
     /// Advance any queued Ministür / paste+CR submissions (sending delayed `\r` or flushing queued
     /// first messages once the TUI becomes ready, or restoring drafts on failure/timeout).
     pub fn tick_ministur_submit_if_due(&mut self, now: Instant) -> bool {
-        if self.pending_submits.is_empty() {
+        if self.pending_submits.is_empty() && self.queued_submits.is_empty() {
             return false;
         }
         let ids: Vec<SessionId> = self.pending_submits.keys().copied().collect();
@@ -3219,26 +3382,23 @@ impl AppModel {
                 continue;
             };
             match state {
-                PendingSubmit::WaitingForCr { send_cr_at } => {
+                PendingSubmit::WaitingForCr { send_cr_at, hold } => {
                     if now >= send_cr_at {
                         self.pending_submits.remove(&id);
-                        if let Some(session) = self.manager.session(id)
-                            && session.info.tab_open
-                            && let Some(term) = session.terminal()
-                        {
-                            term.write(vec![b'\r']);
+                        if hold && self.type_block(id) == Some(TypeBlock::Question) {
+                            // It opened after the paste: this Enter would answer it.
+                            self.queue_submit(id, None, TypeBlock::Question, now);
                             changed = true;
+                        } else {
+                            changed |= self.type_into(id, vec![b'\r']);
                         }
                     }
                 }
                 PendingSubmit::Keys { mut steps, next_at } => {
                     if now >= next_at {
                         if let Some(step) = steps.pop_front()
-                            && let Some(session) = self.manager.session(id)
-                            && session.info.tab_open
-                            && let Some(term) = session.terminal()
+                            && self.type_into(id, step)
                         {
-                            term.write(step);
                             changed = true;
                         } else {
                             steps.clear();
@@ -3254,94 +3414,14 @@ impl AppModel {
                 PendingSubmit::TypeAnswer { text, type_at } => {
                     if now >= type_at {
                         self.pending_submits.remove(&id);
-                        if let Some(session) = self.manager.session(id)
-                            && session.info.tab_open
-                            && Self::write_bracketed_payload(session, &text)
-                        {
-                            self.pending_submits.insert(
-                                id,
-                                PendingSubmit::WaitingForCr { send_cr_at: now + self.submit_cr_delay },
-                            );
-                            changed = true;
-                        }
-                    }
-                }
-                PendingSubmit::WaitingForReady { text, queued_at } => {
-                    let Some(session) = self.manager.session(id) else {
-                        self.pending_submits.remove(&id);
-                        if self.active_session == Some(id) && self.ministur_input.is_empty() {
-                            self.ministur_input = text;
-                            self.ministur_cursor = self.ministur_input.len();
-                            self.ministur_selection_anchor = None;
-                        }
-                        changed = true;
-                        continue;
-                    };
-                    if session.info.state != SessionState::Running || session.terminal().is_none() {
-                        self.pending_submits.remove(&id);
-                        if self.active_session == Some(id) && self.ministur_input.is_empty() {
-                            self.ministur_input = text;
-                            self.ministur_cursor = self.ministur_input.len();
-                            self.ministur_selection_anchor = None;
-                        }
-                        self.ui.toast = Some(Toast {
-                            title: "Mesaj gönderilemedi".into(),
-                            body: Some(
-                                "Oturum hazır olmadan kapandı; mesajınız giriş kutusunda korundu."
-                                    .into(),
-                            ),
-                            tone: ToastTone::Warning,
-                        });
-                        changed = true;
-                        continue;
-                    }
-                    let raw_text = crate::ministur_parse::read_terminal_grid_text(session);
-                    let bracketed_mode = session
-                        .terminal()
-                        .is_some_and(|t| t.term.lock().mode().contains(TermMode::BRACKETED_PASTE));
-                    let readiness = crate::ministur_parse::detect_tui_readiness(
-                        session.info.agent,
-                        &raw_text,
-                        bracketed_mode,
-                    );
-                    if readiness == crate::ministur_parse::TuiReadiness::Ready {
-                        if Self::write_bracketed_payload(session, &text) {
-                            self.pending_submits.insert(
-                                id,
-                                PendingSubmit::WaitingForCr {
-                                    send_cr_at: now + self.submit_cr_delay,
-                                },
-                            );
-                        } else {
-                            self.pending_submits.remove(&id);
-                            if self.active_session == Some(id) && self.ministur_input.is_empty() {
-                                self.ministur_input = text;
-                                self.ministur_cursor = self.ministur_input.len();
-                                self.ministur_selection_anchor = None;
-                            }
-                        }
-                        changed = true;
-                    } else if now.saturating_duration_since(queued_at)
-                        >= MINISTUR_READY_WAIT_TIMEOUT
-                    {
-                        self.pending_submits.remove(&id);
-                        if self.active_session == Some(id) && self.ministur_input.is_empty() {
-                            self.ministur_input = text;
-                            self.ministur_cursor = self.ministur_input.len();
-                            self.ministur_selection_anchor = None;
-                        }
-                        self.ui.toast = Some(Toast {
-                            title: "Oturum hazır değil".into(),
-                            body: Some(
-                                "Mesaj zamanında iletilemedi ve giriş kutusunda korundu. Code görünümünü kontrol edin."
-                                    .into(),
-                            ),
-                            tone: ToastTone::Warning,
-                        });
-                        changed = true;
+                        changed |= self.deliver(id, text, true, now).is_ok();
                     }
                 }
             }
+        }
+        let waiting: Vec<SessionId> = self.queued_submits.keys().copied().collect();
+        for id in waiting {
+            changed |= self.tick_queued(id, now);
         }
         if changed {
             self.sync_ui();
@@ -4007,11 +4087,17 @@ impl AppModel {
                         data.quick_replies = QUICK_REPLIES.iter().map(|s| (*s).to_owned()).collect();
                     }
                     data.attachments = self.ministur_attachments.clone();
-                    if matches!(
-                        self.pending_submits.get(&sid),
-                        Some(PendingSubmit::WaitingForReady { .. })
-                    ) {
-                        data.notices.push("Oturum hazır değil, bekleniyor…".into());
+                    if let Some(queued) = self.queued_submits.get(&sid) {
+                        let note = match queued.why {
+                            TypeBlock::Starting => "Oturum hazır değil, bekleniyor…",
+                            TypeBlock::Question | TypeBlock::UserDraft => {
+                                "Ajan bir soru soruyor, yanıtlayınca gönderilecek"
+                            }
+                        };
+                        data.notices.push(note.into());
+                        data.placeholder = note.into();
+                        data.quick_replies = vec![CANCEL_QUEUED_LABEL.into()];
+                        data.cancel_queued = true;
                     }
                     let (_stream_rect, metrics) = compute_ministur_scroll_metrics_approx(
                         self.last_content_rect,
@@ -4420,6 +4506,7 @@ impl AppModel {
             AppEvent::TerminalWake => {
                 let now_act = self.activity_now();
                 self.note_terminal_activity(now_act);
+                self.forget_closed_answers(now_act);
                 let submit_flushed = self.tick_ministur_submit_if_due(now_act);
                 let had_scroll_chip = self.ui.terminal_scroll_offset > 0;
                 if let Some(id) = self.active_session {
@@ -5480,6 +5567,8 @@ impl AppModel {
         self.ministur_last_total_h.remove(&id);
         self.session_activity.remove(&id);
         self.pending_submits.remove(&id);
+        self.queued_submits.remove(&id);
+        self.answering_other.remove(&id);
         self.last_paste_at.remove(&id);
         self.open_tab_order.retain(|&candidate| candidate != id);
         if self.mcp_panel_session == Some(id) {
@@ -6519,6 +6608,13 @@ impl AppModel {
                 }
                 Effects::damage(DamageKind::Chrome)
             }
+            HitTarget::MinisturCancelQueued => {
+                if let Some(sid) = self.active_session {
+                    self.cancel_queued(sid);
+                    self.sync_ui();
+                }
+                Effects::damage(DamageKind::Chrome)
+            }
             HitTarget::MinisturModel => {
                 // The agent's own picker is the source of truth for models and effort levels: ask
                 // for it (like typing `/model`) without touching the draft in the composer. The
@@ -6543,7 +6639,7 @@ impl AppModel {
                 let Some(session) = self.manager.session(sid) else {
                     return Effects::damage(DamageKind::None);
                 };
-                let screen = crate::ministur_parse::read_terminal_grid_text(session);
+                let screen = live_screen(session);
                 // Only press a digit that really is on the menu right now (a stale click is a no-op).
                 let prompt = crate::prompt_screen::parse_choice_prompt(&screen);
                 let option = prompt.as_ref().and_then(|p| p.options.iter().find(|o| o.number == number).cloned());
@@ -6552,7 +6648,7 @@ impl AppModel {
                     && self.press_menu_option(sid, &prompt, number)
                 {
                     if option.other {
-                        self.answering_other.insert(sid);
+                        self.answering_other.insert(sid, None);
                         self.ui.toast = Some(Toast {
                             title: "Yanıtını yaz".into(),
                             body: Some("Aşağıdaki kutuya yaz ve Enter'a bas.".into()),
@@ -7209,7 +7305,7 @@ impl AppModel {
                 let due = pasted_at + self.submit_cr_delay;
                 if now < due {
                     self.pending_submits
-                        .insert(id, PendingSubmit::WaitingForCr { send_cr_at: due });
+                        .insert(id, PendingSubmit::WaitingForCr { send_cr_at: due, hold: false });
                     return Effects::damage(DamageKind::Terminal);
                 }
             }
@@ -8012,13 +8108,13 @@ mod tests {
         // Sending: queued through the same path as Ministür; a second one waits its turn.
         let send = format!(r#"{{"v":1,"id":3,"op":"send","session":"{ui_id}","text":"merhaba"}}"#);
         assert!(ok(&call(&mut model, 0, &send)));
-        assert!(model.pending_submits.contains_key(&sid), "the message is on its way into the session");
+        assert!(model.queued_submits.contains_key(&sid), "the message is on its way into the session");
         assert_eq!(code(&call(&mut model, 0, &send)), "bad-request");
 
         // An observer is refused and nothing is queued for it.
-        model.pending_submits.clear();
+        model.queued_submits.clear();
         assert_eq!(code(&call(&mut model, 1, &send)), "forbidden");
-        assert!(model.pending_submits.is_empty());
+        assert!(model.queued_submits.is_empty() && model.pending_submits.is_empty());
         // No approval is waiting, so an answer is refused.
         let decide = format!(r#"{{"v":1,"id":4,"op":"decide","session":"{ui_id}","approval":"a","decision":"allow"}}"#);
         assert_eq!(code(&call(&mut model, 0, &decide)), "bad-request");
@@ -10928,6 +11024,319 @@ mod tests {
         }
         model.manager.terminate_all();
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    const ASKS: &str = "Allow calling this tool?\n> 1. Yes, allow tool call\n  2. No, deny tool call\n  \
+        ↑/↓ navigate · tab amend\nesc to cancel";
+    const IDLE: &str = "● Tamam.\n────\n>\n────\n? for shortcuts";
+
+    /// An agent session that only shows what the test puts on its screen.
+    struct FakeAgent {
+        model: AppModel,
+        id: SessionId,
+        now: Instant,
+    }
+
+    impl FakeAgent {
+        fn new(agent: ProcessAgent) -> Self {
+            let mut model = AppModel::new(Arc::new(|| {}));
+            model.settings.view_mode = PersistedViewMode::Ministur;
+            model.ui.view_mode = ViewMode::Ministur;
+            model.reduce(AppEvent::SpawnCustom {
+                agent,
+                cwd: std::env::temp_dir(),
+                program: "cmd.exe".into(),
+                args: vec!["/C".into(), "echo hazir& ping -n 60 127.0.0.1 >NUL".into()],
+            });
+            let id = model.active_session.expect("session");
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !live_screen(model.manager.session(id).unwrap()).contains("hazir") {
+                assert!(Instant::now() < deadline, "the fake agent never started");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let now = Instant::now();
+            model.set_activity_clock_for_test(Some(now));
+            Self { model, id, now }
+        }
+
+        fn show(&mut self, screen: &str) {
+            let term = self.model.manager.session(self.id).unwrap().terminal().unwrap().term.clone();
+            let mut proc: ade_term::alacritty_terminal::vte::ansi::Processor = Default::default();
+            // Real agents keep bracketed paste on, also while they ask something.
+            let text = format!("\x1b[?2004h\x1b[2J\x1b[H{}", screen.replace('\n', "\r\n"));
+            proc.advance(&mut *term.lock(), text.as_bytes());
+        }
+
+        /// Lets `ms` pass the way the main loop would see it.
+        fn pass(&mut self, ms: u64) {
+            self.now += Duration::from_millis(ms);
+            self.model.set_activity_clock_for_test(Some(self.now));
+            self.model.forget_closed_answers(self.now);
+            self.model.tick_ministur_submit_if_due(self.now);
+        }
+
+        fn send(&mut self, text: &str) {
+            self.model.ministur_input = text.into();
+            self.model.submit_ministur_input();
+        }
+
+        /// What was typed since the last call, with the paste markers taken off.
+        fn typed(&self) -> Vec<String> {
+            let log = self.model.typed_log.take();
+            log.iter()
+                .map(|(_, b)| String::from_utf8_lossy(b).replace("\x1b[200~", "").replace("\x1b[201~", ""))
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_message_waits_while_a_question_is_open_then_goes() {
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut f = FakeAgent::new(ProcessAgent::Claude);
+        let asks = "● Bash(cargo build)\n  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n\n  Esc to cancel · Tab to amend";
+        let idle = "● Tamam.\n────\n❯\n────\n? for shortcuts";
+        f.show(asks);
+        f.send("devam et");
+        assert!(f.model.ministur_input.is_empty());
+        f.pass(75);
+        // An open question has no time limit.
+        f.pass(60_000);
+        assert!(f.typed().is_empty());
+        let MainContent::Ministur(data) = &f.model.ui.content else {
+            panic!("Ministür");
+        };
+        assert!(data.placeholder.contains("yanıtlayınca gönderilecek"));
+        assert!(data.cancel_queued && data.quick_replies.len() == 1);
+
+        // A menu that is only redrawn is still open.
+        f.show("");
+        f.pass(20);
+        f.show(asks);
+        f.pass(300);
+        assert!(f.typed().is_empty());
+
+        f.show(idle);
+        f.pass(20);
+        assert!(f.typed().is_empty());
+        f.pass(300);
+        assert_eq!(f.typed(), ["devam et"]);
+        f.pass(75);
+        assert_eq!(f.typed(), ["\r"]);
+        f.pass(5_000);
+        assert!(f.typed().is_empty() && f.model.submit_next_due().is_none());
+        f.model.manager.terminate_all();
+    }
+
+    #[test]
+    fn a_starting_agent_that_asks_first_gets_nothing_typed() {
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut f = FakeAgent::new(ProcessAgent::Agy);
+        f.show("Do you trust the files in this folder?");
+        f.send("ilk mesaj");
+        // The input line shows up for a moment, then the question.
+        f.show(IDLE);
+        f.pass(20);
+        f.show(ASKS);
+        f.pass(300);
+        f.pass(20_000);
+        assert!(f.typed().is_empty());
+        f.show(IDLE);
+        f.pass(20);
+        f.pass(300);
+        assert_eq!(f.typed(), ["ilk mesaj"]);
+        f.model.manager.terminate_all();
+    }
+
+    #[test]
+    fn enter_is_held_when_a_question_opens_after_the_paste() {
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut f = FakeAgent::new(ProcessAgent::Agy);
+        f.show(IDLE);
+        f.send("devam et");
+        assert_eq!(f.typed(), ["devam et"]);
+        f.show(ASKS);
+        f.pass(75);
+        f.pass(30_000);
+        assert!(f.typed().is_empty(), "this Enter would allow the tool call");
+        f.show(IDLE);
+        f.pass(20);
+        f.pass(300);
+        f.pass(5_000);
+        assert_eq!(f.typed(), ["\r"], "exactly one Enter");
+        f.model.manager.terminate_all();
+    }
+
+    /// Against a real agent: `MINY_GUARD_AGENT` (claude, codex or agy) asks something in the folder
+    /// `MINY_GUARD_CWD`, then a message must leave the open question alone. Without
+    /// `MINY_GUARD_ASK`, a request that needs a permission, the folder trust question is used, which
+    /// costs no quota. Screens go to `MINY_GUARD_OUT`.
+    #[test]
+    #[ignore = "starts a real agent"]
+    fn typing_guard_probe() {
+        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+        let (Some(program), Some(cwd), Some(out)) =
+            (var("MINY_GUARD_AGENT"), var("MINY_GUARD_CWD"), var("MINY_GUARD_OUT"))
+        else {
+            return;
+        };
+        let agent = match program.as_str() {
+            "claude" => ProcessAgent::Claude,
+            "codex" => ProcessAgent::Codex,
+            _ => ProcessAgent::Agy,
+        };
+        let args = var("MINY_GUARD_ARGS").unwrap_or_default();
+        let mut model = AppModel::new(Arc::new(|| {}));
+        model.reduce(AppEvent::SpawnCustom {
+            agent,
+            cwd: cwd.into(),
+            program: format!("{program}.exe"),
+            args: args.split_whitespace().map(str::to_owned).collect(),
+        });
+        let id = model.active_session.expect("session");
+        let screen = |model: &AppModel| live_screen(model.manager.session(id).unwrap());
+        let save = |model: &AppModel, step: &str| {
+            let path = std::path::Path::new(&out).join(format!("{program}.{step}.txt"));
+            std::fs::write(path, screen(model)).unwrap();
+        };
+        // Waits for a state that holds for a second, as the screen builds up in parts.
+        let settle = |model: &mut AppModel, want: Option<TypeBlock>, secs: u64| {
+            let deadline = Instant::now() + Duration::from_secs(secs);
+            let mut since = None;
+            while Instant::now() < deadline {
+                model.tick_ministur_submit_if_due(Instant::now());
+                let held = *since.get_or_insert_with(Instant::now);
+                if model.type_block(id) != want {
+                    since = None;
+                } else if held.elapsed() > Duration::from_secs(1) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            false
+        };
+        let ui_id = id.as_ui_id();
+        if let Some(ask) = var("MINY_GUARD_ASK") {
+            let ready = settle(&mut model, None, 60);
+            save(&model, "1-ready");
+            assert!(ready, "the agent never got ready");
+            model.remote_submit(&ui_id, &ask).unwrap();
+        }
+        let asked = settle(&mut model, Some(TypeBlock::Question), 120);
+        save(&model, "2-question");
+        assert!(asked, "no question was recognised");
+        model.typed_log.take();
+        model.remote_submit(&ui_id, "bekleyen mesaj").unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            model.tick_ministur_submit_if_due(Instant::now());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        save(&model, "3-after");
+        assert!(model.typed_log.take().is_empty());
+        assert_eq!(model.type_block(id), Some(TypeBlock::Question), "the question is still open");
+        model.manager.terminate_all();
+    }
+
+    #[test]
+    fn phone_messages_use_the_same_guard() {
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut f = FakeAgent::new(ProcessAgent::Agy);
+        let ui_id = f.id.as_ui_id();
+        f.show(ASKS);
+        // The user looks at older output; the question is at the bottom all the same.
+        let term = f.model.manager.session(f.id).unwrap().terminal().unwrap().term.clone();
+        {
+            let mut proc: ade_term::alacritty_terminal::vte::ansi::Processor = Default::default();
+            let mut term = term.lock();
+            proc.advance(&mut *term, "eski\r\n".repeat(200).as_bytes());
+            drop(term);
+        }
+        f.show(ASKS);
+        term.lock().scroll_display(Scroll::Delta(100));
+        assert!(f.model.remote_submit(&ui_id, "telefondan").is_ok());
+        assert!(f.model.remote_submit(&ui_id, "ikinci").is_err());
+        f.pass(20_000);
+        assert!(f.typed().is_empty());
+        f.show(IDLE);
+        f.pass(20);
+        f.pass(300);
+        f.pass(75);
+        assert_eq!(f.typed(), ["telefondan", "\r"]);
+        f.model.manager.terminate_all();
+    }
+
+    #[test]
+    fn answering_the_question_itself_still_works() {
+        const COLOURS: &str = "Hangi renk?\n❯ 1. Mavi\n  2. Type something else\n  enter to select · esc to cancel";
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut f = FakeAgent::new(ProcessAgent::Claude);
+        let choose = |f: &mut FakeAgent, idx: usize| {
+            f.model.reduce(AppEvent::Hit {
+                target: HitTarget::MinisturChoice(idx),
+                pointer_logical: (0.0, 0.0),
+            });
+        };
+        f.show(COLOURS);
+        f.send("sonra da bunu yap");
+        // The waiting message does not lock the answer.
+        choose(&mut f, 1);
+        f.send("yeşil");
+        f.pass(75);
+        assert_eq!(f.typed(), ["yeşil", "\r"], "the written answer goes into the open question");
+        f.show("● Tamam.\n────\n❯\n────");
+        f.pass(20);
+        f.pass(300);
+        f.pass(75);
+        assert_eq!(f.typed(), ["sonra da bunu yap", "\r"]);
+
+        // From the phone: a written answer, and a plain decision.
+        let ui_id = f.id.as_ui_id();
+        f.show(COLOURS);
+        assert!(f.model.remote_choose(&ui_id, 2, Some("sarı")).is_ok());
+        f.pass(350);
+        f.pass(75);
+        assert_eq!(f.typed(), ["sarı", "\r"]);
+        assert!(f.model.remote_decide(&ui_id, ade_remote::Decision::Allow).is_ok());
+        f.model.manager.terminate_all();
+    }
+
+    #[test]
+    fn a_dismissed_written_answer_does_not_reach_the_next_question() {
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut f = FakeAgent::new(ProcessAgent::Claude);
+        f.show("Hangi renk?\n❯ 1. Mavi\n  2. Type something else\n  enter to select · esc to cancel");
+        f.model.reduce(AppEvent::Hit {
+            target: HitTarget::MinisturChoice(1),
+            pointer_logical: (0.0, 0.0),
+        });
+        f.show("● Vazgeçildi.\n────\n❯\n────");
+        f.pass(20);
+        f.show("Do you want to proceed?\n❯ 1. Yes\n  2. No\n  Esc to cancel");
+        f.pass(300);
+        f.send("dur, önce anlat");
+        f.pass(75);
+        f.pass(5_000);
+        assert!(f.typed().is_empty());
+        f.model.manager.terminate_all();
+    }
+
+    #[test]
+    fn a_waiting_message_can_be_taken_back() {
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut f = FakeAgent::new(ProcessAgent::Agy);
+        f.show(ASKS);
+        f.send("devam et");
+        f.model.ministur_input = "yeni taslak".into();
+        f.model.reduce(AppEvent::Hit {
+            target: HitTarget::MinisturCancelQueued,
+            pointer_logical: (0.0, 0.0),
+        });
+        assert_eq!(f.model.ministur_input, "devam et\nyeni taslak");
+        f.show(IDLE);
+        f.pass(20);
+        f.pass(5_000);
+        assert!(f.typed().is_empty());
+        f.model.manager.terminate_all();
     }
 
     #[test]

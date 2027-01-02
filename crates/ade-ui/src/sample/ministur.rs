@@ -92,6 +92,7 @@ pub fn ministur_main() -> MinisturData {
         composer_selection: None,
         attachments: Vec::new(),
         quick_replies: Vec::new(),
+        cancel_queued: false,
         chips: vec![
             ("@ Dosya".into(), false),
             ("/ Komut".into(), false),
@@ -155,6 +156,7 @@ pub fn ministur_delegation_showcase() -> MinisturData {
         composer_selection: None,
         attachments: Vec::new(),
         quick_replies: Vec::new(),
+        cancel_queued: false,
         chips: vec![
             ("@ Dosya".into(), false),
             ("/ Komut".into(), false),

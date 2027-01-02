@@ -59,7 +59,7 @@ fn is_footer(low: &str) -> bool {
 }
 
 /// `❯ 1. Red`, `  2. Blue`, `> 3) Other` -> (number, label).
-fn option_line(line: &str) -> Option<(u8, &str)> {
+pub(crate) fn option_line(line: &str) -> Option<(u8, &str)> {
     let t = line.trim_start();
     let t = t.strip_prefix(['❯', '>', '›']).unwrap_or(t).trim_start();
     let digits = t.chars().take_while(char::is_ascii_digit).count();
@@ -124,6 +124,10 @@ pub fn parse_choice_prompt(screen: &str) -> Option<ChoicePrompt> {
             pending_desc = Vec::new();
             first_option_line = Some(i);
             continue;
+        }
+        if options.is_empty() && matches!(line.trim(), "❯" | "›" | ">") {
+            // The agent's own input line: what stands above it is conversation, not a menu.
+            return None;
         }
         if options.is_empty() {
             // Between the options and the footer there may be a "More models" row or an effort
@@ -244,6 +248,9 @@ mod tests {
         // A numbered list in a message above the prompt, with no menu footer.
         let list = "1. first\n2. second\n3. third\n❯\n  esc to interrupt";
         assert_eq!(parse_choice_prompt(list), None);
+        // agy shows "esc to cancel" under its input line while it works.
+        let busy = "Steps:\n1. first\n2. second\n────\n>\n────\nesc to cancel";
+        assert_eq!(parse_choice_prompt(busy), None);
         assert_eq!(parse_choice_prompt(""), None);
     }
 }

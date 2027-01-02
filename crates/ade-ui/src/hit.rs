@@ -10,7 +10,7 @@ use crate::dialogs::{
     compute_picker_layout, compute_settings_panel_layout, compute_toast_layout,
 };
 use crate::layout::{ApproxMeasure, TextMeasure, WindowLayout};
-use crate::ministur::compute_ministur_hit_rects;
+use crate::ministur::{compute_ministur_hit_rects, quick_target};
 use crate::overlays::compute_mcp_panel_layout;
 use crate::quota::{
     compute_agy_popover_rect, compute_quota_chip_rects, compute_quota_provider_rects,
@@ -125,6 +125,8 @@ pub enum HitTarget {
     MinisturModel,
     /// Ministür composer quick reply pill `idx` (sends its text at once).
     MinisturQuick(usize),
+    /// Takes back the message that waits for the agent.
+    MinisturCancelQueued,
     /// Ministür choice card option `idx` (0-based; the agent's menu number is `idx + 1`).
     MinisturChoice(usize),
     /// Roaming Ministür mascot sprite (click to pet / jump / wake from sleep).
@@ -298,6 +300,7 @@ impl HitTarget {
             HitTarget::MinisturChoice(0),
             HitTarget::MinisturModel,
             HitTarget::MinisturQuick(0),
+            HitTarget::MinisturCancelQueued,
             HitTarget::MinisturMascot,
             HitTarget::MinisturAttachmentRemove(0),
             HitTarget::TerminalScrollBottom,
@@ -509,7 +512,7 @@ fn build_hit_map<M: TextMeasure>(
             map.push(deny, HitTarget::MinisturApproveDeny);
         }
         for (idx, r) in hits.quick {
-            map.push(r, HitTarget::MinisturQuick(idx));
+            map.push(r, quick_target(data, idx));
         }
         if let Some(r) = hits.model_label {
             map.push(r, HitTarget::MinisturModel);

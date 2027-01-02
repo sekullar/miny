@@ -2092,6 +2092,7 @@ fn mark_target_region(target: &HitTarget, dmg: &mut MotionDamage) {
         | HitTarget::MinisturChoice(_)
         | HitTarget::MinisturModel
         | HitTarget::MinisturQuick(_)
+        | HitTarget::MinisturCancelQueued
         | HitTarget::MinisturMascot
         | HitTarget::MinisturAttachmentRemove(_)
         | HitTarget::TerminalScrollBottom
@@ -2616,6 +2617,7 @@ mod tests {
             composer_selection: None,
             attachments: Vec::new(),
             quick_replies: Vec::new(),
+            cancel_queued: false,
             chips: Vec::new(),
             send_label: "Gönder".into(),
             scroll_offset: 0.0,

@@ -14,6 +14,7 @@ mod console;
 mod design_demo;
 mod sound;
 mod transcript_ministur;
+mod type_guard;
 mod updater;
 mod usage_bridge;
 mod window_bounds;
@@ -1654,11 +1655,12 @@ impl ApplicationHandler<Wake> for App {
             if let Some(activity_due) = self.model.activity_timeout_next_due() {
                 due = due.min(activity_due);
             }
-            if let Some(submit_due) = self.model.submit_next_due() {
-                due = due.min(submit_due);
-            }
             Some(due)
         };
+        // A message on its way to an agent does not wait for the window to be shown.
+        if let Some(submit_due) = self.model.submit_next_due() {
+            next_background_due = Some(next_background_due.map_or(submit_due, |d| d.min(submit_due)));
+        }
         if caret_blinking {
             let caret_due = now + ade_ui::primitives::caret_blink_next_change();
             next_background_due = Some(next_background_due.map_or(caret_due, |d| d.min(caret_due)));

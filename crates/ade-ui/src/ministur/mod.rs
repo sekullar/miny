@@ -207,6 +207,15 @@ fn compute_stream_layout<M: TextMeasure>(
     (col_x, col_w, strip_h, stream_rect, heights, gap, start_y, total_h)
 }
 
+/// What quick reply `idx` does.
+pub(crate) fn quick_target(data: &MinisturData, idx: usize) -> HitTarget {
+    if data.cancel_queued {
+        HitTarget::MinisturCancelQueued
+    } else {
+        HitTarget::MinisturQuick(idx)
+    }
+}
+
 /// Compute exact interactive hit rectangles for Ministür (tool rows, approval buttons, mascot, send button).
 /// Pill rects for `data.quick_replies`, laid out left to right after the composer chips and kept
 /// left of `right_limit`. `width(text, size, weight)` measures label text at `FONT_SMALL`.
@@ -1145,7 +1154,7 @@ fn draw_ministur_composer(
         data,
         quick_limit,
     ) {
-        let hover = motion.map(|m| m.interaction(&HitTarget::MinisturQuick(idx)).hover).unwrap_or(0.0);
+        let hover = motion.map(|m| m.interaction(&quick_target(data, idx)).hover).unwrap_or(0.0);
         fill_rect_stroked(
             dl,
             rect,

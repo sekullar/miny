@@ -431,6 +431,8 @@ pub struct MinisturData {
     pub chips: Vec<(String, bool)>,
     /// One-click replies ("Devam et", "Evet"...) shown in the composer bar when the agent waits for the user.
     pub quick_replies: Vec<String>,
+    /// The only quick reply takes back a message that still waits for the agent.
+    pub cancel_queued: bool,
     pub send_label: String,
     /// Vertical scroll offset upward from the default position (0.0 = default).
     pub scroll_offset: f32,

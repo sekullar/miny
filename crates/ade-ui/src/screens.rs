@@ -313,6 +313,7 @@ pub fn build_ministur_synthetic(painter: &mut CpuPainter, theme: &Theme) -> Buil
         composer_selection: None,
         attachments: Vec::new(),
         quick_replies: Vec::new(),
+        cancel_queued: false,
         chips: vec![("Dosya".into(), false)],
         send_label: "Gönder".into(),
         scroll_offset: 0.0,
