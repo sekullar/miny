@@ -3,7 +3,6 @@
 //! The rules live in `ade-room`. This adds what they need from outside: the clock, what each
 //! session is doing, and the disk. It never touches a terminal; [`RoomHost::tick`] names the
 //! sessions that get the fixed wake line.
-#![allow(dead_code)] // the tools are answered once their connection is there
 
 use std::{
     collections::BTreeMap,
@@ -139,6 +138,7 @@ impl RoomHost {
         Ok(host)
     }
 
+    #[cfg(test)]
     pub fn id(&self) -> &str {
         self.files.id()
     }

@@ -72,9 +72,10 @@ impl OpenRoom {
 }
 
 impl AppModel {
-    /// Lets the open room follow its sessions and wakes those it names. Returns whether the window
+    /// Answers what the agents asked through their tools, follows their sessions and wakes those it names. Returns whether the window
     /// has to be drawn again.
     pub fn tick_room(&mut self, now: Instant, now_ms: u64) -> bool {
+        self.answer_room_calls(now_ms);
         let Some(mut open) = self.room.take() else {
             return false;
         };
@@ -97,6 +98,7 @@ impl AppModel {
             .collect();
         for (_, id) in &bound {
             if self.room_session_is_gone(*id) {
+                self.room_ui.drop_key(*id);
                 open.host.unbind(*id);
                 continue;
             }
@@ -149,8 +151,7 @@ impl AppModel {
     }
 
     /// Answers a tool call that came in for `session`.
-    #[allow(dead_code)] // called once the tools' connection is there
-    pub fn room_call(&mut self, session: SessionId, tool: RoomTool, now_ms: u64) -> Result<String, String> {
+    pub(super) fn room_call(&mut self, session: SessionId, tool: RoomTool, now_ms: u64) -> Result<String, String> {
         match &mut self.room {
             Some(open) => open.host.answer(session, tool, now_ms),
             None => Err(room_text::NOT_IN_ROOM.to_owned()),

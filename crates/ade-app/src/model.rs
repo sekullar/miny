@@ -1027,6 +1027,7 @@ impl AppModel {
         motion.sync_targets(&ui);
         motion.apply_to_ui(&mut ui);
         Self {
+            room_ui: room_ui::RoomUi::new(wake.clone()),
             manager: SessionManager::with_wake(wake),
             views: HashMap::new(),
             active_session: None,
@@ -1100,7 +1101,6 @@ impl AppModel {
             pending_submits: HashMap::new(),
             queued_submits: HashMap::new(),
             room: None,
-            room_ui: room_ui::RoomUi::default(),
             typed_keys: HashMap::new(),
             #[cfg(test)]
             typed_log: std::cell::RefCell::default(),

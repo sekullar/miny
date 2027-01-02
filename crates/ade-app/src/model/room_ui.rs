@@ -2,7 +2,10 @@
 //!
 //! While the room is in front no session is active, so no key can reach a terminal by accident.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, mpsc},
+};
 
 use ade_room::{AgentKind, AgentPermissions, SeatId, SeatKind, WriteMode};
 use ade_sessions::{AgentKind as ProcessAgent, SessionId, SessionState};
@@ -21,6 +24,7 @@ use crate::{
     folder_path::{normalize_windows_folder_path, pick_initial_folder},
     room_files::{self, SavedRoom},
     room_host::RoomHost,
+    room_link::{self, RoomCall, RoomLink},
     room_view,
 };
 
@@ -29,7 +33,6 @@ const FEATURE: usize = 1;
 const MAX_FIELD_CHARS: usize = 60;
 
 /// What the room needs in the window even while none is open.
-#[derive(Default)]
 pub(super) struct RoomUi {
     /// Where rooms are saved instead of next to Miny's own state.
     pub(super) dir: Option<PathBuf>,
@@ -37,9 +40,54 @@ pub(super) struct RoomUi {
     listed: Vec<SavedRoom>,
     /// What was asked, with the title of the question.
     ask: Option<(Ask, String)>,
+    /// Wakes the main loop when a tool call comes in.
+    wake: Arc<dyn Fn() + Send + Sync>,
+    /// The agents' way into the room, from the first agent on until the room is closed.
+    link: Option<(RoomLink, mpsc::Receiver<RoomCall>)>,
+    /// Where the keys lie instead of next to Miny's own state.
+    pub(super) key_dir: Option<PathBuf>,
     /// Started instead of the real agents.
     #[cfg(test)]
     pub(super) fake_agent: Option<(String, Vec<String>)>,
+}
+
+impl RoomUi {
+    pub(super) fn new(wake: Arc<dyn Fn() + Send + Sync>) -> RoomUi {
+        RoomUi {
+            dir: None,
+            listed: Vec::new(),
+            ask: None,
+            wake,
+            link: None,
+            key_dir: None,
+            #[cfg(test)]
+            fake_agent: None,
+        }
+    }
+
+    /// Makes the key with which `session` speaks in the room, and returns its file.
+    fn make_key(&mut self, session: SessionId) -> Result<PathBuf, String> {
+        let failed = |error: std::io::Error| format!("Oda bağlantısı açılamadı: {error}");
+        if self.link.is_none() {
+            let dir = self.key_dir.clone().or_else(room_link::default_dir).ok_or("Oda klasörü bulunamadı.")?;
+            let (calls, incoming) = mpsc::channel();
+            let wake = self.wake.clone();
+            let hand_over = move |call| {
+                if calls.send(call).is_ok() {
+                    wake();
+                }
+            };
+            self.link = Some((RoomLink::start(dir, Arc::new(hand_over)).map_err(failed)?, incoming));
+        }
+        let (link, _) = self.link.as_ref().ok_or_else(String::new)?;
+        link.register(session).map_err(failed)
+    }
+
+    pub(super) fn drop_key(&self, session: SessionId) {
+        if let Some((link, _)) = &self.link {
+            link.revoke(session);
+        }
+    }
 }
 
 /// What the open confirmation is about.
@@ -437,17 +485,38 @@ impl AppModel {
         if !folder.is_dir() {
             return Err(format!("Klasör bulunamadı: {}", folder.display()));
         }
+        // The agent asks for its tools as soon as it starts, so its key is there first.
+        let session = self.manager.next_session_id();
+        let key_file = self.room_ui.make_key(session)?;
+        let started = self.spawn_room_agent(kind, folder, &key_file);
+        if started.as_ref().ok() != Some(&session) {
+            self.room_ui.drop_key(session);
+        }
+        started
+    }
+
+    fn spawn_room_agent(&mut self, kind: AgentKind, folder: PathBuf, _key_file: &Path) -> Result<SessionId, String> {
         #[cfg(test)]
         if let Some((program, args)) = self.room_ui.fake_agent.clone() {
             let args = args.into_iter().map(Into::into).collect();
             return self.manager.spawn_fake_with_config(process_kind(kind), folder, program, args, self.terminal_config());
         }
-        let _ = process_kind(kind);
+        let _ = (process_kind(kind), folder);
         Err("Oda bağlantısı hazır değil.".to_owned())
+    }
+
+    /// Answers the tool calls that came in since the last time.
+    pub(super) fn answer_room_calls(&mut self, now_ms: u64) {
+        while let Some(call) = self.room_ui.link.as_ref().and_then(|(_, calls)| calls.try_recv().ok()) {
+            let answer = self.room_call(call.session, call.tool, now_ms);
+            // The caller may have given up in the meantime.
+            let _ = call.reply.try_send(answer);
+        }
     }
 
     /// Ends the session of a seat; the seat and its conversation stay.
     fn end_room_session(&mut self, id: SessionId) {
+        self.room_ui.drop_key(id);
         self.keep_conversation(id);
         if self.manager.session(id).is_some() {
             self.terminate_session(id);
@@ -473,6 +542,7 @@ impl AppModel {
             self.keep_conversation(id);
         }
         self.room = None;
+        self.room_ui.link = None;
     }
 
     fn close_room(&mut self) {
@@ -481,6 +551,7 @@ impl AppModel {
             self.end_room_session(id);
         }
         self.room = None;
+        self.room_ui.link = None;
         self.ui.room_dialog = None;
         self.ui.room_menu = None;
         self.active_session = self.active_session.or_else(|| self.first_open_tab());
@@ -1016,7 +1087,7 @@ mod tests {
         model::{AppEvent, tests::MODEL_PTY_LOCK},
         room_host::tests::temp_dir,
     };
-    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     const PLAIN: KeyMods = KeyMods { ctrl: false, shift: false, alt: false };
 
@@ -1035,6 +1106,7 @@ mod tests {
         fn start(dir: &Path) -> AppModel {
             let mut model = AppModel::new(Arc::new(|| {}));
             model.room_ui.dir = Some(dir.join("rooms"));
+            model.room_ui.key_dir = Some(dir.join("keys"));
             let wait = vec!["/C".to_owned(), "ping -n 60 127.0.0.1 >NUL".to_owned()];
             model.room_ui.fake_agent = Some(("cmd.exe".to_owned(), wait));
             model.recent_folders = vec![dir.to_string_lossy().into_owned()];
@@ -1106,6 +1178,37 @@ mod tests {
 
         fn seat(&self, name: &str) -> SeatId {
             self.host().room().seats().iter().find(|s| s.name == name).unwrap().id
+        }
+
+        fn keys(&self) -> Vec<PathBuf> {
+            let dir = std::fs::read_dir(self.dir.join("keys"));
+            dir.into_iter().flatten().flatten().map(|e| e.path()).collect()
+        }
+
+        /// What the agent of `seat` gets when it calls `tool`, over the same program and connection as
+        /// a real one.
+        fn call(&mut self, seat: SeatId, tool: &str, args: &str) -> String {
+            let id = self.host().session(seat).unwrap();
+            let key = self.dir.join("keys").join(format!("{}-{}.json", std::process::id(), id.as_ui_id()));
+            self.call_with(key, tool, args)
+        }
+
+        fn call_with(&mut self, key: PathBuf, tool: &str, args: &str) -> String {
+            let request = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{tool}","arguments":{args}}}}}"#
+            );
+            let caller = std::thread::spawn(move || {
+                let mut out = Vec::new();
+                miny_room::serve(request.as_bytes(), &mut out, &key).unwrap();
+                String::from_utf8(out).unwrap()
+            });
+            let started = Instant::now();
+            while !caller.is_finished() && started.elapsed() < Duration::from_secs(20) {
+                self.model.tick_room(Instant::now(), now_ms());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(caller.is_finished(), "{tool} got no answer");
+            caller.join().unwrap()
         }
 
         fn start_dialog(&self) -> &StartDialog {
@@ -1237,6 +1340,65 @@ mod tests {
         w.hit(HitTarget::RoomDialogOk);
         let seat = w.host().room().seat(w.seat("Bıdık")).unwrap();
         assert_eq!(seat.permissions, AgentPermissions { external_requests: true, commands: false });
+    }
+
+    #[test]
+    fn agents_speak_in_the_room_through_their_own_connection() {
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut w = Window::new();
+        w.create();
+        assert!(w.keys().is_empty(), "nothing listens before the first agent");
+        w.add(UiAgent::Claude, "Bıdık");
+        w.add(UiAgent::Codex, "Zilli");
+        assert_eq!(w.keys().len(), 2);
+        let (bidik, zilli) = (w.seat("Bıdık"), w.seat("Zilli"));
+        assert!(w.call(bidik, "room_say", r#"{"text":"Merhaba, ben geldim."}"#).contains("Gönderildi"));
+        assert!(w.call(zilli, "room_status", "{}").contains("Zilli"));
+        let said = w.host().room().recent(5).iter().map(|m| (m.from, m.text.clone())).collect::<Vec<_>>();
+        assert_eq!(said, [(bidik, "Merhaba, ben geldim.".to_owned())]);
+        w.model.tick_room(Instant::now() + Duration::from_secs(1), now_ms());
+        assert_eq!(w.room().rows.len(), 1, "it is on the screen without a click");
+
+        // A key ends with its session.
+        let old = w.keys().into_iter().find(|k| k.to_string_lossy().contains("-s1.")).unwrap();
+        let copy = w.dir.join("copy.json");
+        std::fs::copy(&old, &copy).unwrap();
+        w.hit(HitTarget::RoomSeatMenu(bidik.0));
+        w.hit(HitTarget::RoomMenuItem(1));
+        assert!(!old.exists() && w.keys().len() == 2);
+        assert!(w.call_with(copy, "room_say", r#"{"text":"hâlâ buradayım"}"#).contains("bir odada değil"));
+        assert!(w.call(bidik, "room_say", r#"{"text":"Döndüm."}"#).contains("Gönderildi"));
+        assert_eq!(w.host().room().recent(5).len(), 2);
+    }
+
+    #[test]
+    fn closing_the_app_saves_the_room_and_removes_keys() {
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut w = Window::new();
+        for close_room in [true, false] {
+            w.create();
+            w.add(UiAgent::Claude, "Bıdık");
+            assert_eq!(w.keys().len(), 1);
+            if close_room {
+                w.hit(HitTarget::RoomClose);
+                w.hit(HitTarget::ConfirmOk);
+            } else {
+                w.restart();
+            }
+            assert!(w.keys().is_empty());
+        }
+        assert_eq!(room_files::list(&w.dir.join("rooms")).len(), 2);
+    }
+
+    #[test]
+    fn an_agent_whose_tab_was_closed_has_no_key() {
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut w = Window::new();
+        w.create();
+        w.add(UiAgent::Claude, "Bıdık");
+        w.hit(HitTarget::TabClose(0));
+        w.model.tick_room(Instant::now() + Duration::from_secs(1), now_ms());
+        assert!(w.keys().is_empty());
     }
 
     #[test]

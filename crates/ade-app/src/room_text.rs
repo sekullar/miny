@@ -2,7 +2,6 @@
 //!
 //! Messages and plans are written by others, so their lines are quoted: no text can pass for a
 //! message of somebody else or for a rule of the room.
-#![allow(dead_code)] // the tools are answered once their connection is there
 
 use std::fmt::Write as _;
 
