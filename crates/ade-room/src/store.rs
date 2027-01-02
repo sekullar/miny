@@ -270,25 +270,9 @@ impl Room {
                 SeatKind::Human => None,
             };
 
-            let mut pending_tag = opt_u64(item, "pending_tag")?;
-            if let Some(seq) = pending_tag
-                && (seq == 0 || seq >= next_seq)
-            {
+            let read_askers = opt_str(item, "read_askers")?.map(str::to_owned);
+            if read_askers.as_deref().is_some_and(|a| !valid_askers(a)) {
                 return Err(StoreError::Invalid);
-            }
-            let external_upto = req_u64(item, "external_upto")?;
-            if external_upto >= next_seq {
-                return Err(StoreError::Invalid);
-            }
-            let mut granted_upto = req_u64(item, "granted_upto")?;
-            if granted_upto >= next_seq {
-                return Err(StoreError::Invalid);
-            }
-
-            // A wake that was granted before closing but never read must be re-emitted on reopen.
-            if matches!(kind, SeatKind::Agent(_)) && granted_upto > cursor {
-                pending_tag = Some(pending_tag.map_or(granted_upto, |p| p.max(granted_upto)));
-                granted_upto = cursor;
             }
 
             seats.push(Seat {
@@ -307,9 +291,9 @@ impl Room {
                         SeatKind::Human => Activity::Idle,
                         SeatKind::Agent(_) => Activity::Absent,
                     },
-                    pending_tag,
-                    external_upto,
-                    granted_upto,
+                    pending_tag: None,
+                    read_askers,
+                    granted_upto: cursor,
                     last_permissions,
                     mood: MoodState::default(),
                     turn: None,
@@ -382,6 +366,7 @@ impl Room {
                 external,
                 asked_by,
                 tagged,
+                withdrawn: req_bool(item, "withdrawn")?,
             });
         }
 
@@ -731,9 +716,14 @@ impl Room {
         // Jobs that were released but not seen wait for the owner again, and their old message no
         // longer wakes anybody. Jobs that do not belong to the plan are not kept open.
         for (to, seq) in released {
-            room.withdraw_tag(to, seq);
+            room.withdraw(to, seq);
         }
         room.recheck_handoffs();
+        // Wakes that were not read to the end are given again.
+        let seats: Vec<SeatId> = room.seats.iter().map(|s| s.id).collect();
+        for seat in seats {
+            room.refresh_pending(seat);
+        }
         Ok(room)
     }
 
@@ -787,17 +777,9 @@ impl Room {
                         ("cursor", Value::uint(s.cursor)),
                         ("last_permissions", saved_perms),
                         (
-                            "pending_tag",
-                            rt.and_then(|r| r.pending_tag)
-                                .map_or(Value::Null, Value::uint),
-                        ),
-                        (
-                            "external_upto",
-                            Value::uint(rt.map_or(0, |r| r.external_upto)),
-                        ),
-                        (
-                            "granted_upto",
-                            Value::uint(rt.map_or(0, |r| r.granted_upto)),
+                            "read_askers",
+                            rt.and_then(|r| r.read_askers.as_deref())
+                                .map_or(Value::Null, Value::str),
                         ),
                     ])
                 })
@@ -999,6 +981,7 @@ fn encode_message(m: &Message) -> Value {
                     .collect(),
             ),
         ),
+        ("withdrawn", Value::Bool(m.withdrawn)),
     ])
 }
 
@@ -1051,7 +1034,7 @@ fn uint_len(mut n: u64) -> usize {
 
 /// Exact serialized byte length of [`encode_message`] without allocating intermediate strings.
 fn json_message_len(m: &Message) -> usize {
-    // {"seq":..,"from":..,"from_name":..,"text":..,"at_ms":..,"external":..,"asked_by":..,"tagged":[..]}
+    // {"seq":..,"from":..,"from_name":..,"text":..,"at_ms":..,"external":..,"asked_by":..,"tagged":[..],"withdrawn":..}
     7 + uint_len(m.seq)
         + 8
         + uint_len(u64::from(m.from.0))
@@ -1071,6 +1054,8 @@ fn json_message_len(m: &Message) -> usize {
             .iter()
             .map(|s| uint_len(u64::from(s.0)))
             .sum::<usize>()
+        + 13
+        + if m.withdrawn { 4 } else { 5 }
         + 1
 }
 
@@ -1320,6 +1305,7 @@ mod tests {
                 external: false,
                 asked_by: None,
                 tagged: vec![],
+                withdrawn: true,
             },
             Message {
                 seq: 999_999,
@@ -1330,6 +1316,7 @@ mod tests {
                 external: true,
                 asked_by: Some("Ortak".into()),
                 tagged: vec![SeatId(3), SeatId(12)],
+                withdrawn: false,
             },
         ];
         for msg in &samples {
@@ -1628,6 +1615,21 @@ mod tests {
             ));
             assert_eq!(back.requests()[0].asked_by, "Ortak");
         }
+    }
+
+    #[test]
+    fn a_full_room_opens_after_a_person_takes_a_tagged_name() {
+        let (mut room, sen) = Room::new("Sen");
+        let ortak = room.add_person("Ortak").unwrap();
+        for i in 1..=8 {
+            room.add_agent(sen, AgentKind::Claude, &format!("A{i}"))
+                .unwrap();
+        }
+        let ortak_seat = room.human_seat(ortak).unwrap();
+        room.post(ortak_seat, "@hepsi @Yeni", 10).unwrap();
+        room.rename(sen, room.human_seat(sen).unwrap(), "Yeni")
+            .unwrap();
+        assert!(Room::from_json(&room.to_json()).is_ok());
     }
 
     #[test]

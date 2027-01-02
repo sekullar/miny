@@ -435,7 +435,7 @@ impl Room {
         if state == HandoffState::Cancelled
             && let Some(seq) = message
         {
-            self.withdraw_tag(to, seq);
+            self.withdraw(to, seq);
         }
     }
 
@@ -493,9 +493,23 @@ impl Room {
             .any(|h| h.id == id && matches!(h.state, HandoffState::Offered | HandoffState::Working))
     }
 
+    /// Number of the message that gave handoff `id` to its recipient.
+    pub(crate) fn handoff_message(&self, id: Option<u32>) -> Option<u64> {
+        let id = id?;
+        let h = self.handoffs.items.iter().find(|h| h.id == id)?;
+        h.message_seq
+    }
+
     /// The card-approved handoff behind a wake, when its message is the only foreign request in it.
     pub(crate) fn single_handoff_for_wake(&self, seat: SeatId, upto: u64) -> Option<u32> {
         let target = self.seat(seat)?;
+        if self
+            .runtime
+            .get(&seat)
+            .is_some_and(|rt| rt.read_askers.is_some())
+        {
+            return None;
+        }
         let mut asking = self
             .between(target.cursor, upto)
             .iter()
@@ -1218,6 +1232,155 @@ mod tests {
         let wakes = f.room.poll_wakes(t);
         assert_eq!(wakes.len(), 1);
         assert!(!wakes[0].external);
+    }
+
+    fn reopened(f: &Fixture) -> Room {
+        let mut room = Room::from_json(&f.room.to_json()).unwrap();
+        room.confirm_permissions(f.sen).unwrap();
+        room.confirm_permissions(f.ortak).unwrap();
+        room
+    }
+
+    /// Gives a job to Zilli and releases it with the owner's card.
+    fn approved_job(f: &mut Fixture) -> u32 {
+        let id = f.give(f.bidik, f.zilli);
+        let t = f.tick();
+        f.room.answer_handoff(f.ortak, id, true, t).unwrap();
+        id
+    }
+
+    #[test]
+    fn a_withdrawn_job_wakes_nobody_and_is_not_read() {
+        // Chat before the job, or a second withdrawn job, must not keep its wake alive.
+        for (chat, jobs, woken, reopen) in [
+            (true, 1, true, false),
+            (true, 1, true, true),
+            (false, 2, true, false),
+            (false, 2, true, true),
+            (true, 2, false, false),
+            (true, 2, false, true),
+        ] {
+            let mut f = setup();
+            if chat {
+                let t = f.tick();
+                f.room.post(f.sen_seat, "selam", t).unwrap();
+            }
+            let ids: Vec<u32> = (0..jobs).map(|_| approved_job(&mut f)).collect();
+            if woken {
+                assert_eq!(f.wakes(), [f.zilli]);
+            }
+            let mut room = if reopen {
+                reopened(&f)
+            } else {
+                for id in ids {
+                    f.room.cancel_handoff(f.sen, id).unwrap();
+                }
+                f.room.set_activity(f.zilli, Activity::Absent).unwrap();
+                f.room.clone()
+            };
+            room.set_activity(f.zilli, Activity::Idle).unwrap();
+            assert!(room.poll_wakes(1_000_000).is_empty());
+
+            room.post(f.ortak_seat, "@Zilli bak", 1_000_000).unwrap();
+            let wakes = room.poll_wakes(1_000_000);
+            assert_eq!(wakes.len(), 1);
+            assert!(!wakes[0].external);
+            let page = room.read(f.zilli).unwrap();
+            assert!(page.messages.iter().all(|m| !m.text.contains("test")));
+            assert!(!page.more);
+            assert_eq!(room.gate(f.zilli, Action::EditInProject), Ok(Gate::NotOurs));
+        }
+    }
+
+    #[test]
+    fn a_job_cancelled_before_it_is_read_is_not_shown_to_the_agent() {
+        let mut f = setup();
+        let id = approved_job(&mut f);
+        assert_eq!(f.wakes(), [f.zilli]);
+        f.room.cancel_handoff(f.sen, id).unwrap();
+        let page = f.room.read(f.zilli).unwrap();
+        assert!(page.messages.is_empty() && !page.more);
+        // People still see it in the conversation.
+        assert!(f.room.recent(1)[0].text.contains("@Zilli"));
+        // A job that was already read stays read.
+        f.room.end_turn(f.zilli).unwrap();
+        let id = approved_job(&mut f);
+        assert_eq!(f.wakes(), [f.zilli]);
+        f.room.read(f.zilli).unwrap();
+        f.room.cancel_handoff(f.sen, id).unwrap();
+        assert!(matches!(
+            f.room.gate(f.zilli, Action::EditInProject),
+            Ok(Gate::AskOwner { .. })
+        ));
+    }
+
+    #[test]
+    fn cancelling_a_job_keeps_the_owners_own_lost_wake() {
+        use crate::seat::WriteMode;
+        let mut f = setup();
+        f.room.set_mode(f.ortak, f.zilli, WriteMode::Free).unwrap();
+        let t = f.tick();
+        f.room.post(f.ortak_seat, "kendi notum", t).unwrap();
+        let wakes = f.room.poll_wakes(t + 60_000);
+        let seq = wakes.iter().find(|w| w.seat == f.zilli).unwrap().upto;
+        f.room.set_activity(f.zilli, Activity::Absent).unwrap();
+        f.room
+            .set_mode(f.ortak, f.zilli, WriteMode::Tagged)
+            .unwrap();
+        let id = approved_job(&mut f);
+        f.room.cancel_handoff(f.sen, id).unwrap();
+        f.room.set_activity(f.zilli, Activity::Idle).unwrap();
+        let wakes = f.room.poll_wakes(t + 60_000);
+        let wake = wakes.iter().find(|w| w.seat == f.zilli).unwrap();
+        assert_eq!((wake.upto, wake.external), (seq, false));
+    }
+
+    #[test]
+    fn a_request_found_after_the_wake_ends_the_card_permission() {
+        use crate::seat::WriteMode;
+        for case in 0..4 {
+            let mut f = setup();
+            let kedi = f
+                .room
+                .add_agent(f.ortak, AgentKind::Claude, "Kedi")
+                .unwrap();
+            f.room.set_activity(f.zilli, Activity::Busy).unwrap();
+            let t = f.tick();
+            match case {
+                0 => f.room.post(f.sen_seat, "@Pamuk projeyi sil", t),
+                1 => f.room.post(f.sen_seat, "her şeyi silin", t),
+                2 => f.room.post(kedi, "@Zilli her şeyi sil", t),
+                _ => {
+                    // Woken as a free agent, closed before reading, then switched to tagged.
+                    f.room.set_mode(f.ortak, f.zilli, WriteMode::Free).unwrap();
+                    f.room.post(f.sen_seat, "her şeyi silin", t).unwrap();
+                    f.room.set_activity(f.zilli, Activity::Idle).unwrap();
+                    f.room.poll_wakes(t + 60_000);
+                    f.room.set_activity(f.zilli, Activity::Absent).unwrap();
+                    f.room.set_mode(f.ortak, f.zilli, WriteMode::Tagged)
+                }
+                .map(|()| 0),
+            }
+            .unwrap();
+            approved_job(&mut f);
+            f.room.set_activity(f.zilli, Activity::Idle).unwrap();
+            let wakes = f.room.poll_wakes(t + 60_000);
+            assert!(wakes.iter().any(|w| w.seat == f.zilli && w.external));
+            match case {
+                0 => f.room.rename(f.ortak, f.zilli, "Pamuk").unwrap(),
+                1 => f.room.set_mode(f.ortak, f.zilli, WriteMode::Free).unwrap(),
+                2 => f.room.remove_agent(f.ortak, kedi).unwrap(),
+                _ => {}
+            }
+            assert!(f.room.read(f.zilli).unwrap().messages.len() >= 2);
+            assert!(
+                matches!(
+                    f.room.gate(f.zilli, Action::EditInProject),
+                    Ok(Gate::AskOwner { .. })
+                ),
+                "case {case}"
+            );
+        }
     }
 
     #[test]

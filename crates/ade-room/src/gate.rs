@@ -163,18 +163,13 @@ impl Room {
     /// while a sub-agent started for somebody else is running.
     pub fn end_turn(&mut self, seat: SeatId) -> Result<(), RoomError> {
         self.agent_owner(seat)?;
-        let handoff = self.external_turn(seat).and_then(|t| t.handoff);
         self.drop_turn(seat);
         if self
             .seat(seat)
             .is_some_and(|s| self.unread_external_wake(s))
         {
-            let upto = self.runtime.get(&seat).map_or(0, |rt| rt.external_upto);
+            let upto = self.runtime.get(&seat).map_or(0, |rt| rt.granted_upto);
             self.start_turn(seat, upto, true);
-            // The same wake goes on: what was already read still decides about the card's permission.
-            if let Some(turn) = self.runtime.get_mut(&seat).and_then(|rt| rt.turn.as_mut()) {
-                turn.handoff = handoff;
-            }
             return Ok(());
         }
         let asked_by = self
@@ -416,7 +411,6 @@ impl Room {
     /// The agent's session is gone. Its turn and sub-agents end, and messages it was woken for but
     /// did not read wait for a new wake.
     pub(crate) fn session_lost(&mut self, seat: SeatId) {
-        let handoff = self.external_turn(seat).and_then(|t| t.handoff);
         self.drop_turn(seat);
         for child in &mut self.gates.children {
             if child.parent == seat && child.result.is_none() {
@@ -427,20 +421,9 @@ impl Room {
         if let Some(rt) = self.runtime.get_mut(&seat)
             && rt.granted_upto > cursor
         {
-            let lost = cursor + 1..=rt.granted_upto;
-            rt.pending_tag = rt.pending_tag.max(Some(rt.granted_upto));
             rt.granted_upto = cursor;
-            // The agent may remember the part it read, so a job that had no permission in this
-            // wake does not get it when the rest is given again.
-            for h in &self.handoffs.items {
-                if h.to == seat
-                    && Some(h.id) != handoff
-                    && h.message_seq.is_some_and(|seq| lost.contains(&seq))
-                {
-                    self.handoffs.card_approved.remove(&h.id);
-                }
-            }
         }
+        self.refresh_pending(seat);
     }
 
     /// A new plan answers nothing that was asked under the old one.
@@ -484,22 +467,23 @@ impl Room {
         }
     }
 
-    /// Who is behind an external wake: everybody whose unread message asks this agent, or else
-    /// everybody else who wrote. A relayed message names the original asker, not the agent that
-    /// passed it on.
+    /// Who is behind an external wake: everybody whose message in it asks this agent. A relayed
+    /// message names the original asker, not the agent that passed it on.
     fn external_asker(&self, seat: SeatId, upto: u64) -> String {
         let Some(target) = self.seat(seat) else {
             return UNKNOWN_ASKER.to_owned();
         };
         let unread = self.between(target.cursor, upto);
         let mut names: Vec<&str> = Vec::new();
+        if let Some(read) = self
+            .runtime
+            .get(&seat)
+            .and_then(|rt| rt.read_askers.as_deref())
+        {
+            add_names(&mut names, read);
+        }
         for m in unread.iter().filter(|m| self.asks(m, target)) {
             add_names(&mut names, m.asked_by.as_deref().unwrap_or(&m.from_name));
-        }
-        if names.is_empty() {
-            for m in unread.iter().filter(|m| self.foreign(m, target)) {
-                add_names(&mut names, m.asked_by.as_deref().unwrap_or(&m.from_name));
-            }
         }
         if names.is_empty() {
             return UNKNOWN_ASKER.to_owned();
@@ -969,6 +953,38 @@ mod tests {
         let wakes = f.room.poll_wakes(f.now + 120_000);
         let wake = wakes.iter().find(|w| w.seat == f.bidik).unwrap();
         assert!(!wake.external);
+    }
+
+    #[test]
+    fn a_long_wake_stays_external_until_it_is_read_to_the_end() {
+        let mut f = setup();
+        f.room.set_activity(f.bidik, Activity::Busy).unwrap();
+        f.say(f.ortak_seat, "@Bıdık sil");
+        for _ in 0..3 * crate::room::MAX_READ_MESSAGES {
+            f.say(f.sen_seat, "not");
+        }
+        f.say(f.sen_seat, "@Bıdık bak");
+        f.room.set_activity(f.bidik, Activity::Idle).unwrap();
+        assert!(f.room.poll_wakes(f.now)[0].external);
+
+        // Only the first page holds the request; the rest is the owner's own.
+        for _ in 0..2 {
+            assert!(f.room.read(f.bidik).unwrap().more);
+            f.room.end_turn(f.bidik).unwrap();
+            f.ask(f.bidik, Action::EditInProject);
+            assert_eq!(f.room.requests()[0].asked_by, "Ortak");
+        }
+        f.room = Room::from_json(&f.room.to_json()).unwrap();
+        f.room.confirm_permissions(f.sen).unwrap();
+        f.room.set_activity(f.bidik, Activity::Idle).unwrap();
+        assert!(f.room.poll_wakes(f.now)[0].external);
+        f.ask(f.bidik, Action::EditInProject);
+        assert_eq!(f.room.requests()[0].asked_by, "Ortak");
+
+        while f.room.read(f.bidik).unwrap().more {}
+        f.room.end_turn(f.bidik).unwrap();
+        assert_eq!(f.gate(f.bidik, Action::EditInProject), Gate::NotOurs);
+        assert_eq!(f.say(f.sen_seat, "@Bıdık bak"), [(f.bidik, false)]);
     }
 
     #[test]

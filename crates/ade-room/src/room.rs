@@ -48,8 +48,11 @@ pub struct Message {
     pub external: bool,
     /// Who started the external request, when `external` is set.
     pub asked_by: Option<String>,
-    /// Agents this message tagged, by seat, so later renames do not change who was meant.
+    /// Agents this message is meant for, by seat, so later renames and mode changes do not change
+    /// that: the ones it tagged and the free ones it woke.
     pub tagged: Vec<SeatId>,
+    /// A job that was taken back before its agent read it. Agents no longer get this message.
+    pub withdrawn: bool,
 }
 
 /// One page of messages returned by [`Room::read`].
@@ -95,9 +98,11 @@ pub(crate) struct PersonState {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SeatRuntime {
     pub(crate) activity: Activity,
+    /// Last message meant for this agent that no wake has covered yet.
     pub(crate) pending_tag: Option<u64>,
-    /// Last message of the latest external wake. Above the cursor it has not been read yet.
-    pub(crate) external_upto: u64,
+    /// Who asked for something in the part of the current wake that was already read. Empty once
+    /// the wake is read to the end.
+    pub(crate) read_askers: Option<String>,
     pub(crate) granted_upto: u64,
     pub(crate) last_permissions: Option<AgentPermissions>,
     pub(crate) mood: MoodState,
@@ -365,7 +370,7 @@ impl Room {
         if let Some(target) = self.seats.iter_mut().find(|s| s.id == seat) {
             target.name = name.to_owned();
         }
-        self.note_foreign_tags(seat);
+        self.adopt_tags(seat);
         Ok(())
     }
 
@@ -468,6 +473,7 @@ impl Room {
             external: asked_by.is_some(),
             asked_by,
             tagged,
+            withdrawn: false,
         });
         self.prune_messages();
 
@@ -508,36 +514,50 @@ impl Room {
             });
         }
 
-        let mut page = Vec::new();
+        let mut page: Vec<Message> = Vec::new();
         let mut total_bytes = 0usize;
         let mut more = false;
+        let mut new_cursor = granted_upto;
 
-        let start = self.messages.partition_point(|m| m.seq <= cursor);
-        for msg in self.messages.get(start..).unwrap_or(&[]) {
-            if msg.seq > granted_upto {
-                break;
-            }
+        let unread = self.between(cursor, granted_upto);
+        for msg in unread.iter().filter(|m| !m.withdrawn) {
             let next_bytes = total_bytes.saturating_add(msg.text.len());
             if !page.is_empty() && (page.len() >= MAX_READ_MESSAGES || next_bytes > MAX_READ_BYTES)
             {
                 more = true;
+                new_cursor = page.last().map_or(cursor, |m| m.seq);
                 break;
             }
             total_bytes = next_bytes;
             page.push(msg.clone());
         }
 
-        let new_cursor = if let Some(last) = page.last() {
-            last.seq
-        } else {
-            // All messages in (cursor, granted_upto] were pruned from the log.
-            granted_upto
-        };
         // Reading somebody else's request outside its wake still counts as serving it.
-        let external =
-            self.unread_external_wake(target) || page.iter().any(|m| self.asks(m, target));
-        if external && self.external_turn(seat).is_none() {
+        if self.external_turn(seat).is_none() && self.unread_external_wake(target) {
             self.start_turn(seat, granted_upto, true);
+        }
+        let Some(target) = self.seats.get(idx) else {
+            return Err(RoomError::NoSuchSeat);
+        };
+        let asking: Vec<&Message> = page.iter().filter(|m| self.asks(m, target)).collect();
+        let mut askers = None;
+        for m in &asking {
+            let name = m.asked_by.as_deref().unwrap_or(&m.from_name);
+            askers = join_askers(askers.as_deref(), Some(name));
+        }
+        // The card's permission ends as soon as the agent reads any other request.
+        let card = self.external_turn(seat).and_then(|t| t.handoff);
+        let card_seq = self.handoff_message(card);
+        let only_card = asking.iter().all(|m| Some(m.seq) == card_seq);
+        if let Some(rt) = self.runtime.get_mut(&seat) {
+            rt.read_askers = if more {
+                join_askers(rt.read_askers.as_deref(), askers.as_deref())
+            } else {
+                None
+            };
+            if !only_card && let Some(turn) = rt.turn.as_mut() {
+                turn.handoff = None;
+            }
         }
         if let Some(target_mut) = self.seats.get_mut(idx) {
             target_mut.cursor = new_cursor;
@@ -608,12 +628,6 @@ impl Room {
                 (WriteMode::Tagged, Some(tag_seq)) => tag_seq,
                 (WriteMode::Tagged, None) => continue,
             };
-            let external = self.unread_external_wake(seat)
-                || self
-                    .between(seat.cursor, upto)
-                    .iter()
-                    .any(|m| self.asks(m, seat));
-
             if upto <= delivered {
                 continue;
             }
@@ -621,10 +635,8 @@ impl Room {
             if let Some(rt_mut) = self.runtime.get_mut(&seat.id) {
                 rt_mut.pending_tag = None;
                 rt_mut.granted_upto = rt_mut.granted_upto.max(upto);
-                if external {
-                    rt_mut.external_upto = rt_mut.external_upto.max(upto);
-                }
             }
+            let external = self.unread_external_wake(seat);
 
             wakes.push(Wake {
                 seat: seat.id,
@@ -634,6 +646,7 @@ impl Room {
         }
 
         for wake in &wakes {
+            self.mark_free_wake(wake.seat);
             self.start_turn(wake.seat, wake.upto, wake.external);
         }
         wakes
@@ -679,61 +692,86 @@ impl Room {
     /// Whether `m` asks `seat` for something on behalf of somebody else. A free agent acts on any
     /// message, a tagged one only on messages that tag it.
     pub(crate) fn asks(&self, m: &Message, seat: &Seat) -> bool {
-        (seat.mode == WriteMode::Free || m.tagged.contains(&seat.id)) && self.foreign(m, seat)
+        !m.withdrawn
+            && (seat.mode == WriteMode::Free || m.tagged.contains(&seat.id))
+            && self.foreign(m, seat)
     }
 
-    /// Whether `seat` was woken by an external request it has not read to the end.
+    /// Whether the wake `seat` has not read to the end holds an external request, read or not.
     pub(crate) fn unread_external_wake(&self, seat: &Seat) -> bool {
-        let upto = self.runtime.get(&seat.id).map_or(0, |rt| rt.external_upto);
-        self.between(seat.cursor, upto)
-            .iter()
-            .any(|m| self.foreign(m, seat))
+        let Some(rt) = self.runtime.get(&seat.id) else {
+            return false;
+        };
+        rt.granted_upto > seat.cursor
+            && (rt.read_askers.is_some()
+                || self
+                    .between(seat.cursor, rt.granted_upto)
+                    .iter()
+                    .any(|m| self.asks(m, seat)))
     }
 
-    /// Unread messages from others that already carried this seat's new name were meant for it.
-    fn note_foreign_tags(&mut self, seat: SeatId) {
-        let Some(target) = self.seats.iter().find(|s| s.id == seat) else {
+    /// Marks unread messages of others that pass `meant` as meant for agent `seat`.
+    fn mark_meant(&mut self, seat: SeatId, meant: impl Fn(&Message) -> bool) {
+        let Some(cursor) = self.seat(seat).map(|s| s.cursor) else {
             return;
         };
-        let found: BTreeSet<u64> = self
-            .between(target.cursor, u64::MAX)
-            .iter()
-            .filter(|m| self.foreign(m, target) && !m.tagged.contains(&seat))
-            .filter(|m| tags_name(&parse_tags(&m.text), &target.name))
-            .map(|m| m.seq)
-            .collect();
-        for m in &mut self.messages {
-            if found.contains(&m.seq) {
+        let start = self.messages.partition_point(|m| m.seq <= cursor);
+        for m in self.messages.iter_mut().skip(start) {
+            if m.from != seat && !m.tagged.contains(&seat) && meant(m) {
                 m.tagged.push(seat);
             }
         }
     }
 
-    /// Takes back the tag of message `seq` for `seat` while it has not been given to the agent.
-    pub(crate) fn withdraw_tag(&mut self, seat: SeatId, seq: u64) {
-        let (Some(target), Some(rt)) = (self.seat(seat), self.runtime.get(&seat)) else {
+    /// A free agent is woken for everything it has not read, and that stays meant for it, also when its mode changes later.
+    fn mark_free_wake(&mut self, seat: SeatId) {
+        if self.seat(seat).is_some_and(|s| s.mode == WriteMode::Free) {
+            self.mark_meant(seat, |_| true);
+        }
+    }
+
+    /// Unread messages that already carried an agent's new name are meant for it.
+    fn adopt_tags(&mut self, seat: SeatId) {
+        let Ok(name) = self
+            .agent_owner(seat)
+            .map(|_| self.seat(seat).map_or(String::new(), |s| s.name.clone()))
+        else {
             return;
         };
-        let delivered = target.cursor.max(rt.granted_upto);
-        if seq <= delivered {
+        self.mark_meant(seat, |m| tags_name(&parse_tags(&m.text), &name));
+        self.refresh_pending(seat);
+    }
+
+    /// Takes back message `seq`, which was written for `seat`, unless it was already read.
+    pub(crate) fn withdraw(&mut self, seat: SeatId, seq: u64) {
+        if self.seat(seat).is_none_or(|s| seq <= s.cursor) {
             return;
         }
-        let waiting = self.between(delivered, u64::MAX);
-        let last_tag = waiting
+        if let Ok(index) = self.messages.binary_search_by_key(&seq, |m| m.seq)
+            && let Some(m) = self.messages.get_mut(index)
+        {
+            m.withdrawn = true;
+        }
+        self.refresh_pending(seat);
+    }
+
+    /// Finds the last message meant for `seat` that no wake has covered.
+    pub(crate) fn refresh_pending(&mut self, seat: SeatId) {
+        let Some(cursor) = self.seat(seat).map(|s| s.cursor) else {
+            return;
+        };
+        let delivered = self
+            .runtime
+            .get(&seat)
+            .map_or(cursor, |rt| rt.granted_upto.max(cursor));
+        let pending = self
+            .between(delivered, u64::MAX)
             .iter()
             .rev()
-            .find(|m| m.seq != seq && m.tagged.contains(&seat))
+            .find(|m| !m.withdrawn && m.tagged.contains(&seat))
             .map(|m| m.seq);
-        let lost_wake = waiting
-            .iter()
-            .any(|m| m.seq != seq && m.seq <= rt.external_upto && self.foreign(m, target))
-            .then_some(rt.external_upto);
-        if let Some(m) = self.messages.iter_mut().find(|m| m.seq == seq) {
-            m.tagged.retain(|s| *s != seat);
-        }
         if let Some(rt) = self.runtime.get_mut(&seat) {
-            rt.pending_tag = last_tag.max(lost_wake);
-            rt.external_upto = lost_wake.unwrap_or(rt.external_upto.min(delivered));
+            rt.pending_tag = pending;
         }
     }
 
