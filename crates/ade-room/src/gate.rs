@@ -6,7 +6,7 @@
 //! system decides.
 
 use crate::mood::clip;
-use crate::room::Room;
+use crate::room::{Message, Room};
 use crate::seat::{AgentKind, AgentPermissions, PersonId, RoomError, SeatId, SeatKind, valid_name};
 
 /// Maximum length of a sub-agent title in characters; longer titles are cut.
@@ -112,6 +112,8 @@ pub struct Child {
 pub(crate) struct Turn {
     pub(crate) external: bool,
     pub(crate) asked_by: String,
+    /// Numbers of the external requests the owner's answers in this turn are about.
+    pub(crate) asks: Vec<u64>,
     pub(crate) allowed: Vec<Action>,
     pub(crate) refused: Vec<Action>,
     pub(crate) handoff: Option<u32>,
@@ -164,28 +166,12 @@ impl Room {
     pub fn end_turn(&mut self, seat: SeatId) -> Result<(), RoomError> {
         self.agent_owner(seat)?;
         self.drop_turn(seat);
-        if self
+        let unread = self
             .seat(seat)
-            .is_some_and(|s| self.unread_external_wake(s))
-        {
+            .is_some_and(|s| self.unread_external_wake(s));
+        if unread || self.child_askers(seat).is_some() {
             let upto = self.runtime.get(&seat).map_or(0, |rt| rt.granted_upto);
             self.start_turn(seat, upto, true);
-            return Ok(());
-        }
-        let asked_by = self
-            .gates
-            .children
-            .iter()
-            .filter(|c| c.parent == seat && c.result.is_none())
-            .find_map(|c| c.asked_by.clone());
-        if let Some(asked_by) = asked_by
-            && let Some(rt) = self.runtime.get_mut(&seat)
-        {
-            rt.turn = Some(Turn {
-                external: true,
-                asked_by,
-                ..Turn::default()
-            });
         }
         Ok(())
     }
@@ -386,26 +372,72 @@ impl Room {
     /// external turn stays external until [`Room::end_turn`]: a forgetful host asks too often
     /// instead of too rarely. One-time permissions never carry over to the new wake.
     pub(crate) fn start_turn(&mut self, seat: SeatId, upto: u64, external: bool) {
-        let previous = self.external_turn(seat).map(|t| t.asked_by.clone());
-        let handoff = if external && previous.is_none() {
+        let previous = self.external_turn(seat).cloned();
+        let helpers = self.child_askers(seat);
+        // A card speaks for its own job only, not for requests the agent is still serving.
+        let handoff = if external && previous.is_none() && helpers.is_none() {
             self.single_handoff_for_wake(seat, upto)
         } else {
             None
         };
+        let mut asks = Vec::new();
         let asked_by = if external {
-            self.external_asker(seat, upto)
+            if let Some(target) = self.seat(seat) {
+                let unread = self.between(target.cursor, upto).iter();
+                asks.extend(unread.filter(|m| self.asks(m, target)).map(|m| m.seq));
+            }
+            self.external_askers(seat, upto)
         } else {
-            previous.clone().unwrap_or_default()
+            previous.as_ref().map(|t| t.asked_by.clone())
         };
+        let asked_by = join_askers(helpers.as_deref(), asked_by.as_deref());
         self.drop_turn(seat);
         if let Some(rt) = self.runtime.get_mut(&seat) {
             rt.turn = Some(Turn {
                 external: external || previous.is_some(),
-                asked_by,
+                asked_by: asked_by.unwrap_or_else(|| UNKNOWN_ASKER.to_owned()),
+                asks,
                 handoff,
                 ..Turn::default()
             });
         }
+    }
+
+    /// The agent is about to read `page`. Requests in it that nobody could ask the owner about when
+    /// the turn began, because of a new name or mode, end the permissions given so far.
+    pub(crate) fn note_new_requests(&mut self, seat: SeatId, page: &[Message]) {
+        let (Some(target), Some(turn)) = (self.seat(seat), self.external_turn(seat)) else {
+            return;
+        };
+        let mut asked_by = Some(turn.asked_by.clone());
+        let mut new = false;
+        for m in page {
+            if self.asks(m, target) && !turn.asks.contains(&m.seq) {
+                let name = m.asked_by.as_deref().unwrap_or(&m.from_name);
+                asked_by = join_askers(asked_by.as_deref(), Some(name));
+                new = true;
+            }
+        }
+        if !new {
+            return;
+        }
+        self.gates.requests.retain(|r| r.agent != seat);
+        if let Some(turn) = self.runtime.get_mut(&seat).and_then(|rt| rt.turn.as_mut()) {
+            turn.asked_by = asked_by.unwrap_or_default();
+            turn.allowed.clear();
+            turn.handoff = None;
+        }
+    }
+
+    /// Who is behind the running sub-agents of `seat`.
+    fn child_askers(&self, seat: SeatId) -> Option<String> {
+        self.gates
+            .children
+            .iter()
+            .filter(|c| c.parent == seat && c.result.is_none())
+            .fold(None, |names: Option<String>, c| {
+                join_askers(names.as_deref(), c.asked_by.as_deref())
+            })
     }
 
     /// The agent's session is gone. Its turn and sub-agents end, and messages it was woken for but
@@ -469,26 +501,22 @@ impl Room {
 
     /// Who is behind an external wake: everybody whose message in it asks this agent. A relayed
     /// message names the original asker, not the agent that passed it on.
-    fn external_asker(&self, seat: SeatId, upto: u64) -> String {
-        let Some(target) = self.seat(seat) else {
-            return UNKNOWN_ASKER.to_owned();
-        };
-        let unread = self.between(target.cursor, upto);
-        let mut names: Vec<&str> = Vec::new();
-        if let Some(read) = self
+    fn external_askers(&self, seat: SeatId, upto: u64) -> Option<String> {
+        let target = self.seat(seat)?;
+        let read = self
             .runtime
             .get(&seat)
-            .and_then(|rt| rt.read_askers.as_deref())
-        {
+            .and_then(|rt| rt.read_askers.as_deref());
+        let mut names: Vec<&str> = Vec::new();
+        if let Some(read) = read {
             add_names(&mut names, read);
         }
-        for m in unread.iter().filter(|m| self.asks(m, target)) {
-            add_names(&mut names, m.asked_by.as_deref().unwrap_or(&m.from_name));
+        for m in self.between(target.cursor, upto) {
+            if self.asks(m, target) {
+                add_names(&mut names, m.asked_by.as_deref().unwrap_or(&m.from_name));
+            }
         }
-        if names.is_empty() {
-            return UNKNOWN_ASKER.to_owned();
-        }
-        names.join(", ")
+        (!names.is_empty()).then(|| names.join(", "))
     }
 }
 
@@ -985,6 +1013,42 @@ mod tests {
         f.room.end_turn(f.bidik).unwrap();
         assert_eq!(f.gate(f.bidik, Action::EditInProject), Gate::NotOurs);
         assert_eq!(f.say(f.sen_seat, "@Bıdık bak"), [(f.bidik, false)]);
+    }
+
+    #[test]
+    fn a_yes_does_not_cover_a_request_that_came_up_later() {
+        for (rename, answered) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut f = setup();
+            f.room.set_activity(f.bidik, Activity::Busy).unwrap();
+            f.say(f.zilli, "@Bıdık küçük düzeltme");
+            f.say(f.ortak_seat, "@Kıvılcım hepsini sil");
+            f.say(f.sen_seat, "@Bıdık devam");
+            f.room.set_activity(f.bidik, Activity::Idle).unwrap();
+            assert!(f.room.poll_wakes(f.now)[0].external);
+            let request = f.ask(f.bidik, Action::EditInProject);
+            assert_eq!(f.room.requests()[0].asked_by, "Zilli");
+            if answered {
+                f.room.answer_request(f.sen, request, true).unwrap();
+                assert_eq!(f.gate(f.bidik, Action::EditInProject), Gate::Allow);
+            }
+            if rename {
+                f.room.rename(f.sen, f.bidik, "Kıvılcım").unwrap();
+            } else {
+                f.room.set_mode(f.sen, f.bidik, WriteMode::Free).unwrap();
+            }
+            f.read(f.bidik);
+            f.ask(f.bidik, Action::EditInProject);
+            assert_eq!(f.room.requests().len(), 1);
+            assert_eq!(f.room.requests()[0].asked_by, "Zilli, Ortak");
+        }
+
+        // Reading what the owner was asked about does not ask again.
+        let mut f = setup();
+        f.say(f.zilli, "@Bıdık küçük düzeltme");
+        let request = f.ask(f.bidik, Action::EditInProject);
+        f.room.answer_request(f.sen, request, true).unwrap();
+        f.read(f.bidik);
+        assert_eq!(f.gate(f.bidik, Action::EditInProject), Gate::Allow);
     }
 
     #[test]

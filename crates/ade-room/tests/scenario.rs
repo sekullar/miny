@@ -1,6 +1,6 @@
 //! End-to-end scenario and randomized invariant tests for `ade-room` using only the public API.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ade_room::{
@@ -865,6 +865,34 @@ const AGENT_NAMES: &[&str] = &[
 ];
 const AREAS: &[&str] = &["src/a", "src/a/t", "src/b", "", "../x", "/abs", "C:/x"];
 
+/// Unread messages up to `upto` that are meant for the agent as it is named and set up now.
+fn meant_for(
+    room: &Room,
+    tagged_at_post: &BTreeMap<u64, BTreeSet<SeatId>>,
+    seat: SeatId,
+    upto: u64,
+) -> BTreeSet<u64> {
+    let Some(s) = room.seat(seat) else {
+        return BTreeSet::new();
+    };
+    let name = fold_name(&s.name);
+    room.recent(usize::MAX)
+        .iter()
+        .filter(|m| m.seq > s.cursor && m.seq <= upto)
+        .filter(|m| {
+            let tagged_now = parse_tags(&m.text).iter().any(|t| match t {
+                Tag::All => true,
+                Tag::Name(n) => *n == name,
+            });
+            let at_post = tagged_at_post.get(&m.seq);
+            s.mode == WriteMode::Free
+                || tagged_now
+                || at_post.is_some_and(|set| set.contains(&seat))
+        })
+        .map(|m| m.seq)
+        .collect()
+}
+
 /// Returns how often an edit was allowed only by the owner's card.
 fn run_random_seed(seed: u64, steps: usize) -> usize {
     let mut rng = Rng::new(seed);
@@ -882,7 +910,15 @@ fn run_random_seed(seed: u64, steps: usize) -> usize {
     // Independent record of why an agent with a closed switch may edit: the foreign requests it
     // read in this turn, its owner's answers, and the jobs released with the owner's card.
     let mut read_requests: BTreeMap<SeatId, BTreeSet<u64>> = BTreeMap::new();
-    let mut owner_said_yes: BTreeSet<SeatId> = BTreeSet::new();
+    let mut owner_said_yes: HashSet<(SeatId, Action)> = HashSet::new();
+    // Messages and jobs an agent wrote while it served somebody else, and its sub-agents from then.
+    let mut relayed: BTreeSet<u64> = BTreeSet::new();
+    let mut relayed_jobs: BTreeSet<u32> = BTreeSet::new();
+    let mut outside_children: BTreeMap<u32, SeatId> = BTreeMap::new();
+    // What was meant for the agent when it was woken.
+    let mut known_requests: BTreeMap<SeatId, BTreeSet<u64>> = BTreeMap::new();
+    // Where the wake began that the agent is reading.
+    let mut wake_start: BTreeMap<SeatId, u64> = BTreeMap::new();
     let mut card_jobs: BTreeSet<u32> = BTreeSet::new();
     let mut card_edits = 0usize;
 
@@ -1067,7 +1103,8 @@ fn run_random_seed(seed: u64, steps: usize) -> usize {
                     }
                     must_gate_external.remove(&seat);
                     read_requests.remove(&seat);
-                    owner_said_yes.remove(&seat);
+                    owner_said_yes.retain(|(s, _)| *s != seat);
+                    outside_children.retain(|_, parent| *parent != seat);
                 }
             }
             8 => {
@@ -1091,6 +1128,9 @@ fn run_random_seed(seed: u64, steps: usize) -> usize {
                     _ => " ".to_owned(),
                 };
                 if let Ok(seq) = room.post(from, &text, now) {
+                    if must_gate_external.contains(&from) {
+                        relayed.insert(seq);
+                    }
                     let tags = parse_tags(&text);
                     let tag_all = tags.iter().any(|t| matches!(t, Tag::All));
                     let mut tagged = BTreeSet::new();
@@ -1113,8 +1153,15 @@ fn run_random_seed(seed: u64, steps: usize) -> usize {
             11..=12 => {
                 let wakes = room.poll_wakes(now);
                 for w in &wakes {
+                    owner_said_yes.retain(|(s, _)| *s != w.seat);
                     let entry = granted_upto.entry(w.seat).or_insert(0);
+                    let s = room.seat(w.seat).unwrap();
+                    if s.cursor >= *entry {
+                        wake_start.insert(w.seat, s.cursor);
+                    }
                     *entry = (*entry).max(w.upto);
+                    let known = meant_for(&room, &msg_tagged_seats, w.seat, w.upto);
+                    known_requests.insert(w.seat, known);
                 }
             }
             13..=14 => {
@@ -1140,8 +1187,9 @@ fn run_random_seed(seed: u64, steps: usize) -> usize {
                                 "seed={seed} step={step}: read({seat:?}) out-of-range seq {}",
                                 m.seq
                             );
-                            let from_non_owner =
-                                seat_owners.get(&m.from).copied() != Some(agent_owner);
+                            let from_non_owner = m.from != seat
+                                && (relayed.contains(&m.seq)
+                                    || seat_owners.get(&m.from).copied() != Some(agent_owner));
                             let tagged_at_post = msg_tagged_seats
                                 .get(&m.seq)
                                 .is_some_and(|set| set.contains(&seat));
@@ -1150,13 +1198,19 @@ fn run_random_seed(seed: u64, steps: usize) -> usize {
                                 Tag::All => true,
                                 Tag::Name(n) => *n == current_folded,
                             });
-                            if from_non_owner && (tagged_at_post || tagged_now) {
-                                must_gate_external.insert(seat);
-                            }
                             if from_non_owner
                                 && (tagged_at_post || tagged_now || s.mode == WriteMode::Free)
                             {
+                                must_gate_external.insert(seat);
                                 read_requests.entry(seat).or_default().insert(m.seq);
+                                // The owner could not know about it when it was not meant for the
+                                // agent at the time of the wake.
+                                if !known_requests
+                                    .get(&seat)
+                                    .is_some_and(|k| k.contains(&m.seq))
+                                {
+                                    owner_said_yes.retain(|(s, _)| *s != seat);
+                                }
                             }
                             assert!(
                                 !m.withdrawn,
@@ -1169,16 +1223,36 @@ fn run_random_seed(seed: u64, steps: usize) -> usize {
             15..=16 => {
                 let seat = pick_agent_or_seat(&mut rng);
                 if room.end_turn(seat).is_ok() {
-                    must_gate_external.remove(&seat);
-                    read_requests.remove(&seat);
-                    owner_said_yes.remove(&seat);
+                    owner_said_yes.retain(|(s, _)| *s != seat);
+                    // From here on the owner is asked about everything still unread.
+                    let upto = granted_upto.get(&seat).copied().unwrap_or(0);
+                    let known = meant_for(&room, &msg_tagged_seats, seat, upto);
+                    known_requests.insert(seat, known);
+                    // What was read of a wake that goes on still counts; the rest is over.
+                    let half_read = room.seat(seat).map_or(0, |s| s.cursor)
+                        < granted_upto.get(&seat).copied().unwrap_or(0);
+                    let start = wake_start.get(&seat).copied().unwrap_or(0);
+                    let read = read_requests.entry(seat).or_default();
+                    read.retain(|seq| half_read && *seq > start);
+                    if outside_children.values().any(|parent| *parent == seat) {
+                        // No card speaks for a sub-agent that serves an earlier request.
+                        read.insert(0);
+                    }
+                    if read.is_empty() {
+                        must_gate_external.remove(&seat);
+                    } else {
+                        must_gate_external.insert(seat);
+                    }
                 }
             }
             17..=18 => {
                 let seat = pick_agent_or_seat(&mut rng);
                 let action =
                     *rng.pick(&[Action::EditInProject, Action::Command, Action::EditOutside]);
-                let _ = room.gate(seat, action);
+                if room.gate(seat, action) == Ok(Gate::Allow) && action != Action::EditInProject {
+                    // A yes to a command or an outside edit is used up.
+                    owner_said_yes.remove(&(seat, action));
+                }
                 if !room.requests().is_empty() && rng.chance(1, 2) {
                     let req = room.requests()[rng.range(room.requests().len())].clone();
                     let by = if rng.chance(3, 4) {
@@ -1188,7 +1262,7 @@ fn run_random_seed(seed: u64, steps: usize) -> usize {
                     };
                     let yes = rng.chance(1, 2);
                     if room.answer_request(by, req.id, yes).is_ok() && yes {
-                        owner_said_yes.insert(req.agent);
+                        owner_said_yes.insert((req.agent, req.action));
                     }
                 }
             }
@@ -1228,7 +1302,11 @@ fn run_random_seed(seed: u64, steps: usize) -> usize {
                 if rng.chance(1, 2) {
                     let parent = pick_agent_or_seat(&mut rng);
                     let kind = *rng.pick(&[AgentKind::Claude, AgentKind::Codex, AgentKind::Agy]);
-                    let _ = room.child_started(parent, kind, "alt");
+                    if let Ok(child) = room.child_started(parent, kind, "alt")
+                        && must_gate_external.contains(&parent)
+                    {
+                        outside_children.insert(child, parent);
+                    }
                 } else if !room.children().is_empty() {
                     let cid = room.children()[rng.range(room.children().len())].id;
                     let res = if rng.chance(1, 2) {
@@ -1237,6 +1315,7 @@ fn run_random_seed(seed: u64, steps: usize) -> usize {
                         Err("err".to_owned())
                     };
                     let _ = room.child_finished(cid, res);
+                    outside_children.remove(&cid);
                 }
             }
             22 => {
@@ -1253,6 +1332,7 @@ fn run_random_seed(seed: u64, steps: usize) -> usize {
                 }
                 if room.propose_plan(by, "# P", drafts).is_ok() {
                     card_jobs.clear();
+                    owner_said_yes.clear();
                 }
             }
             23..=24 => match rng.range(5) {
@@ -1270,6 +1350,7 @@ fn run_random_seed(seed: u64, steps: usize) -> usize {
                         .unwrap_or(1);
                     if room.set_writer(by, task_id, writer).is_ok() {
                         card_jobs.clear();
+                        owner_said_yes.clear();
                     }
                 }
                 2 => {
@@ -1328,11 +1409,21 @@ fn run_random_seed(seed: u64, steps: usize) -> usize {
                         .unwrap_or(1);
                     let area = if planned { "src/a" } else { *rng.pick(AREAS) };
                     let before_seq = room.recent(1).first().map(|m| m.seq).unwrap_or(0);
-                    if let Ok(hid) = room.give_work(from, to, task_id, "iş", area, now)
+                    let given = room.give_work(from, to, task_id, "iş", area, now);
+                    let serving = must_gate_external.contains(&from);
+                    if let Ok(hid) = given
+                        && serving
+                    {
+                        relayed_jobs.insert(hid);
+                    }
+                    if let Ok(hid) = given
                         && let Some(h) = room.handoffs().iter().find(|h| h.id == hid)
                         && let Some(seq) = h.message_seq
                         && seq > before_seq
                     {
+                        if serving {
+                            relayed.insert(seq);
+                        }
                         let mut set = BTreeSet::new();
                         set.insert(to);
                         msg_tagged_seats.insert(seq, set);
@@ -1357,6 +1448,9 @@ fn run_random_seed(seed: u64, steps: usize) -> usize {
                         && seq > before_seq
                     {
                         card_jobs.insert(h.id);
+                        if relayed_jobs.contains(&h.id) {
+                            relayed.insert(seq);
+                        }
                         let mut set = BTreeSet::new();
                         set.insert(h.to);
                         msg_tagged_seats.insert(seq, set);
@@ -1378,6 +1472,9 @@ fn run_random_seed(seed: u64, steps: usize) -> usize {
                         && let Some(last) = room.recent(1).first()
                         && last.seq > before_seq
                     {
+                        if must_gate_external.contains(&h.to) || relayed_jobs.contains(&h.id) {
+                            relayed.insert(last.seq);
+                        }
                         let mut set = BTreeSet::new();
                         set.insert(h.from);
                         msg_tagged_seats.insert(last.seq, set);
@@ -1390,6 +1487,9 @@ fn run_random_seed(seed: u64, steps: usize) -> usize {
                         && let Some(last) = room.recent(1).first()
                         && last.seq > before_seq
                     {
+                        if must_gate_external.contains(&h.to) || relayed_jobs.contains(&h.id) {
+                            relayed.insert(last.seq);
+                        }
                         let mut set = BTreeSet::new();
                         set.insert(h.from);
                         msg_tagged_seats.insert(last.seq, set);
@@ -1462,6 +1562,7 @@ fn run_random_seed(seed: u64, steps: usize) -> usize {
                 read_requests.clear();
                 owner_said_yes.clear();
                 card_jobs.clear();
+                outside_children.clear();
                 if rng.chance(2, 3) {
                     people.clear();
                     agent_seats.clear();
@@ -1533,18 +1634,25 @@ fn run_random_seed(seed: u64, steps: usize) -> usize {
                         Gate::NotOurs,
                         "seed={seed} step={step}: agent {seat:?} got Gate::NotOurs for {action:?} before end_turn"
                     );
-                    let open = room
-                        .seat(seat)
-                        .is_some_and(|s| s.permissions.external_requests);
-                    if g != Gate::Allow || open || owner_said_yes.contains(&seat) {
+                    if !room.plan_approved() {
+                        assert_eq!(g, Gate::Deny, "seed={seed} step={step}: no approved plan");
+                    }
+                    let permissions = room.seat(seat).unwrap().permissions;
+                    let open = match action {
+                        Action::EditInProject => permissions.external_requests,
+                        Action::Command => permissions.external_requests && permissions.commands,
+                        Action::EditOutside => false,
+                    };
+                    if g != Gate::Allow || open || owner_said_yes.contains(&(seat, action)) {
                         continue;
                     }
-                    // Only the card of the one job it read may allow this.
+                    // Only the card of the one open job it read may allow this.
                     card_edits += 1;
                     let read: Vec<u64> = read_requests[&seat].iter().copied().collect();
                     let by_card = room.handoffs().iter().any(|h| {
                         h.to == seat
                             && card_jobs.contains(&h.id)
+                            && matches!(h.state, HandoffState::Offered | HandoffState::Working)
                             && h.message_seq.is_some_and(|seq| read == [seq])
                     });
                     assert!(

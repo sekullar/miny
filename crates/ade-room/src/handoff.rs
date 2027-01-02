@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::gate::join_askers;
 use crate::mood::clip;
 use crate::plan::{TaskState, area_within, areas_overlap, validate_area};
 use crate::room::Room;
@@ -271,7 +272,7 @@ impl Room {
         let text = format!("@{} {}", to_name, defuse_tags(&title));
         // A job given for somebody else stays their request, even when the giver's turn has ended.
         let asker = self.handoffs.external_askers.get(&id).cloned();
-        let seq = self.post_for(from, &text, now_ms, asker.as_deref())?;
+        let seq = self.post_as(from, &text, now_ms, asker)?;
 
         if let Some(h) = self.handoffs.items.get_mut(index) {
             h.state = HandoffState::Offered;
@@ -354,8 +355,8 @@ impl Room {
             }
         };
 
-        let asker = self.handoffs.external_askers.get(&id).cloned();
-        self.post_for(by, &msg, now_ms, asker.as_deref())?;
+        let asker = self.reply_askers(by, id);
+        self.post_as(by, &msg, now_ms, asker)?;
         self.close_handoff(id, next_state, summary);
         Ok(())
     }
@@ -392,8 +393,8 @@ impl Room {
             "@{from_name} devir #{id} reddedildi: {}",
             defuse_tags(&reason)
         );
-        let asker = self.handoffs.external_askers.get(&id).cloned();
-        self.post_for(by, &msg, now_ms, asker.as_deref())?;
+        let asker = self.reply_askers(by, id);
+        self.post_as(by, &msg, now_ms, asker)?;
         self.close_handoff(id, HandoffState::Declined, reason);
         Ok(())
     }
@@ -493,11 +494,12 @@ impl Room {
             .any(|h| h.id == id && matches!(h.state, HandoffState::Offered | HandoffState::Working))
     }
 
-    /// Number of the message that gave handoff `id` to its recipient.
-    pub(crate) fn handoff_message(&self, id: Option<u32>) -> Option<u64> {
-        let id = id?;
-        let h = self.handoffs.items.iter().find(|h| h.id == id)?;
-        h.message_seq
+    /// Who an answer to job `id` is written for: whoever `by` serves now and whoever was behind the
+    /// job.
+    fn reply_askers(&self, by: SeatId, id: u32) -> Option<String> {
+        let turn = self.external_turn(by).map(|t| t.asked_by.as_str());
+        let job = self.handoffs.external_askers.get(&id);
+        join_askers(turn, job.map(String::as_str))
     }
 
     /// The card-approved handoff behind a wake, when its message is the only foreign request in it.
@@ -1381,6 +1383,161 @@ mod tests {
                 "case {case}"
             );
         }
+    }
+
+    /// Zilli gives Bıdık a job and Bıdık's owner allows it with the card.
+    fn approved_job_for_bidik(f: &mut Fixture) -> u32 {
+        let t = f.tick();
+        let id = f
+            .room
+            .give_work(f.zilli, f.bidik, 2, "deneme", "src/session", t)
+            .unwrap();
+        f.room.answer_handoff(f.sen, id, true, t).unwrap();
+        id
+    }
+
+    #[test]
+    fn the_card_does_not_cover_a_sub_agent_of_an_earlier_request() {
+        let mut f = setup();
+        let t = f.tick();
+        f.room.post(f.ortak_seat, "@Bıdık sil", t).unwrap();
+        assert_eq!(f.wakes(), [f.bidik]);
+        f.room.read(f.bidik).unwrap();
+        let child = f
+            .room
+            .child_started(f.bidik, AgentKind::Codex, "alt iş")
+            .unwrap();
+        let first = approved_job_for_bidik(&mut f);
+        assert_eq!(f.wakes(), [f.bidik]);
+        for read in [false, true] {
+            if read {
+                f.room.read(f.bidik).unwrap();
+            }
+            f.room.end_turn(f.bidik).unwrap();
+            assert!(matches!(
+                f.room.gate(f.bidik, Action::EditInProject),
+                Ok(Gate::AskOwner { .. })
+            ));
+            let asked_by = f.room.requests()[0].asked_by.clone();
+            assert!(asked_by.contains("Ortak"), "{asked_by}");
+        }
+        // Once the sub-agent is done, the next job's card counts again.
+        f.room.child_finished(child, Ok("bitti".into())).unwrap();
+        f.room.end_turn(f.bidik).unwrap();
+        f.room.cancel_handoff(f.sen, first).unwrap();
+        approved_job_for_bidik(&mut f);
+        assert_eq!(f.wakes(), [f.bidik]);
+        f.room.read(f.bidik).unwrap();
+        assert_eq!(f.room.gate(f.bidik, Action::EditInProject), Ok(Gate::Allow));
+        // The job's own sub-agent works under the same card.
+        f.room
+            .child_started(f.bidik, AgentKind::Codex, "alt iş")
+            .unwrap();
+        assert_eq!(f.room.gate(f.bidik, Action::EditInProject), Ok(Gate::Allow));
+    }
+
+    #[test]
+    fn a_job_of_a_removed_agent_reaches_nobody_else() {
+        use crate::seat::WriteMode;
+        for free in [false, true] {
+            let mut f = setup();
+            f.room.set_activity(f.bidik, Activity::Busy).unwrap();
+            approved_job_for_bidik(&mut f);
+            f.room.remove_agent(f.sen, f.bidik).unwrap();
+            if free {
+                f.room.set_mode(f.sen, f.jole, WriteMode::Free).unwrap();
+                let t = f.tick();
+                f.room.post(f.sen_seat, "selam", t).unwrap();
+                assert!(!f.room.poll_wakes(t + 60_000)[0].external);
+            } else {
+                f.room.rename(f.sen, f.jole, "Bıdık").unwrap();
+                assert!(f.wakes().is_empty());
+                let t = f.tick();
+                f.room.post(f.sen_seat, "@Bıdık selam", t).unwrap();
+                assert_eq!(f.wakes(), [f.jole]);
+            }
+            let page = f.room.read(f.jole).unwrap();
+            assert_eq!(page.messages.len(), 1);
+            assert!(page.messages[0].text.contains("selam"));
+        }
+    }
+
+    #[test]
+    fn a_cancelled_job_wakes_no_other_agent_either() {
+        use crate::seat::WriteMode;
+        // Another agent took over the name the job was sent to.
+        let mut f = setup();
+        f.room.set_activity(f.bidik, Activity::Busy).unwrap();
+        let id = approved_job_for_bidik(&mut f);
+        f.room.rename(f.sen, f.bidik, "Kıvılcım").unwrap();
+        f.room.rename(f.sen, f.jole, "Bıdık").unwrap();
+        f.room.cancel_handoff(f.sen, id).unwrap();
+        assert!(f.wakes().is_empty());
+
+        // A free agent was woken over it, but its session closed before it read anything.
+        let mut f = setup();
+        f.room.set_activity(f.bidik, Activity::Busy).unwrap();
+        f.room.set_mode(f.sen, f.jole, WriteMode::Free).unwrap();
+        let t = f.tick();
+        let own = f
+            .room
+            .give_work(f.zilli, f.jole, 2, "deneme", "src/session", t)
+            .unwrap();
+        f.room.answer_handoff(f.sen, own, true, t).unwrap();
+        let other = approved_job_for_bidik(&mut f);
+        assert_eq!(f.wakes(), [f.jole]);
+        f.room.set_activity(f.jole, Activity::Absent).unwrap();
+        f.room.cancel_handoff(f.sen, own).unwrap();
+        f.room.cancel_handoff(f.sen, other).unwrap();
+        f.room.set_activity(f.jole, Activity::Idle).unwrap();
+        assert!(f.wakes().is_empty());
+    }
+
+    #[test]
+    fn nothing_is_left_of_a_half_read_wake_whose_rest_was_withdrawn() {
+        for reopen in [false, true] {
+            let mut f = setup();
+            f.room.set_activity(f.bidik, Activity::Busy).unwrap();
+            let t = f.tick();
+            f.room.post(f.ortak_seat, "@Bıdık a", t).unwrap();
+            for _ in 1..crate::room::MAX_READ_MESSAGES {
+                f.room.post(f.sen_seat, "not", t).unwrap();
+            }
+            let id = approved_job_for_bidik(&mut f);
+            f.room.set_activity(f.bidik, Activity::Idle).unwrap();
+            assert_eq!(f.wakes(), [f.bidik]);
+            assert!(f.room.read(f.bidik).unwrap().more);
+            if reopen {
+                f.room = reopened(&f);
+            } else {
+                f.room.set_activity(f.bidik, Activity::Absent).unwrap();
+            }
+            f.room.cancel_handoff(f.sen, id).unwrap();
+            f.room.set_activity(f.bidik, Activity::Idle).unwrap();
+            assert!(f.wakes().is_empty());
+            let t = f.tick();
+            f.room.post(f.sen_seat, "@Bıdık günaydın", t).unwrap();
+            let wakes = f.room.poll_wakes(t);
+            assert_eq!((wakes.len(), wakes[0].external), (1, false));
+        }
+    }
+
+    #[test]
+    fn a_released_job_names_whoever_was_behind_it_when_it_was_given() {
+        // Given in Bıdık's own turn, released while it serves somebody else.
+        let mut f = setup();
+        let id = f.give(f.bidik, f.zilli);
+        let t = f.tick();
+        f.room.post(f.ortak_seat, "@Bıdık başka iş", t).unwrap();
+        assert_eq!(f.wakes(), [f.bidik]);
+        f.room.answer_handoff(f.ortak, id, true, t).unwrap();
+        assert_eq!(f.room.recent(1)[0].asked_by, None);
+
+        // Given while serving somebody else: that stays known.
+        let id = f.give(f.bidik, f.zilli);
+        f.room.end_turn(f.bidik).unwrap();
+        f.room.answer_handoff(f.ortak, id, true, t).unwrap();
+        assert_eq!(f.room.recent(1)[0].asked_by.as_deref(), Some("Ortak"));
     }
 
     #[test]

@@ -417,16 +417,18 @@ impl Room {
 
     /// Posts a message from `from` at timestamp `now_ms`, returning its sequence number.
     pub fn post(&mut self, from: SeatId, text: &str, now_ms: u64) -> Result<u64, RoomError> {
-        self.post_for(from, text, now_ms, None)
+        // A message written while serving an external request carries that request on.
+        let asked_by = self.external_turn(from).map(|t| t.asked_by.clone());
+        self.post_as(from, text, now_ms, asked_by)
     }
 
-    /// Posts a message that also carries on the request of `behalf`, when given.
-    pub(crate) fn post_for(
+    /// Posts a message that carries on the request of `asked_by`, when given.
+    pub(crate) fn post_as(
         &mut self,
         from: SeatId,
         text: &str,
         now_ms: u64,
-        behalf: Option<&str>,
+        asked_by: Option<String>,
     ) -> Result<u64, RoomError> {
         let Some(sender) = self.seats.iter().find(|s| s.id == from) else {
             return Err(RoomError::NoSuchSeat);
@@ -443,10 +445,6 @@ impl Room {
 
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
-
-        // A message written while serving an external request carries that request on.
-        let turn = self.external_turn(from).map(|t| t.asked_by.as_str());
-        let asked_by = join_askers(turn, behalf);
 
         let tags = parse_tags(text);
         let tag_all = tags.iter().any(|t| matches!(t, Tag::All));
@@ -539,26 +537,19 @@ impl Room {
         let Some(target) = self.seats.get(idx) else {
             return Err(RoomError::NoSuchSeat);
         };
-        let asking: Vec<&Message> = page.iter().filter(|m| self.asks(m, target)).collect();
         let mut askers = None;
-        for m in &asking {
+        for m in page.iter().filter(|m| self.asks(m, target)) {
             let name = m.asked_by.as_deref().unwrap_or(&m.from_name);
             askers = join_askers(askers.as_deref(), Some(name));
         }
-        // The card's permission ends as soon as the agent reads any other request.
-        let card = self.external_turn(seat).and_then(|t| t.handoff);
-        let card_seq = self.handoff_message(card);
-        let only_card = asking.iter().all(|m| Some(m.seq) == card_seq);
         if let Some(rt) = self.runtime.get_mut(&seat) {
             rt.read_askers = if more {
                 join_askers(rt.read_askers.as_deref(), askers.as_deref())
             } else {
                 None
             };
-            if !only_card && let Some(turn) = rt.turn.as_mut() {
-                turn.handoff = None;
-            }
         }
+        self.note_new_requests(seat, &page);
         if let Some(target_mut) = self.seats.get_mut(idx) {
             target_mut.cursor = new_cursor;
         }
@@ -747,12 +738,16 @@ impl Room {
         if self.seat(seat).is_none_or(|s| seq <= s.cursor) {
             return;
         }
-        if let Ok(index) = self.messages.binary_search_by_key(&seq, |m| m.seq)
-            && let Some(m) = self.messages.get_mut(index)
-        {
-            m.withdrawn = true;
+        let Ok(index) = self.messages.binary_search_by_key(&seq, |m| m.seq) else {
+            return;
+        };
+        let Some(m) = self.messages.get_mut(index) else {
+            return;
+        };
+        m.withdrawn = true;
+        for seat in m.tagged.clone() {
+            self.refresh_pending(seat);
         }
-        self.refresh_pending(seat);
     }
 
     /// Finds the last message meant for `seat` that no wake has covered.
@@ -772,6 +767,10 @@ impl Room {
             .map(|m| m.seq);
         if let Some(rt) = self.runtime.get_mut(&seat) {
             rt.pending_tag = pending;
+            if pending.is_none() && rt.granted_upto <= cursor {
+                // Nothing of the wake is left to read.
+                rt.read_askers = None;
+            }
         }
     }
 
@@ -796,10 +795,11 @@ impl Room {
     }
 
     fn remove_seat_internal(&mut self, seat: SeatId) {
+        // While the seat still exists, so that its unread jobs are taken back.
+        self.cancel_handoffs_of(seat);
         self.seats.retain(|s| s.id != seat);
         self.runtime.remove(&seat);
         self.gates.forget_seat(seat);
-        self.cancel_handoffs_of(seat);
 
         if let Some(plan) = self.plan.as_mut() {
             for task in &mut plan.tasks {

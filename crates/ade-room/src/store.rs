@@ -357,6 +357,11 @@ impl Room {
                 }
                 tagged.push(seat);
             }
+            tagged.retain(|id| {
+                seats
+                    .iter()
+                    .any(|s| s.id == *id && matches!(s.kind, SeatKind::Agent(_)))
+            });
             messages.push(Message {
                 seq,
                 from,
@@ -1630,6 +1635,30 @@ mod tests {
         room.rename(sen, room.human_seat(sen).unwrap(), "Yeni")
             .unwrap();
         assert!(Room::from_json(&room.to_json()).is_ok());
+    }
+
+    #[test]
+    fn tags_of_agents_that_left_do_not_fill_a_message() {
+        let (mut room, sen) = Room::new("Sen");
+        let sen_seat = room.human_seat(sen).unwrap();
+        for i in 1..=8 {
+            let seat = room
+                .add_agent(sen, AgentKind::Claude, &format!("A{i}"))
+                .unwrap();
+            room.remove_agent(sen, seat).unwrap();
+        }
+        let bidik = room.add_agent(sen, AgentKind::Claude, "Bıdık").unwrap();
+        room.set_mode(sen, bidik, WriteMode::Free).unwrap();
+        room.post(sen_seat, "selam", 10).unwrap();
+        // A file may name eight agents that are gone.
+        let saved = room
+            .to_json()
+            .replacen("\"tagged\":[]", "\"tagged\":[2,3,4,5,6,7,8,9]", 1);
+        let mut back = Room::from_json(&saved).unwrap();
+        back.confirm_permissions(sen).unwrap();
+        back.set_activity(bidik, Activity::Idle).unwrap();
+        assert_eq!(back.poll_wakes(60_000).len(), 1);
+        assert!(Room::from_json(&back.to_json()).is_ok());
     }
 
     #[test]
