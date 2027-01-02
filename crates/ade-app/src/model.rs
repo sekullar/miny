@@ -53,6 +53,7 @@ use crate::folder_path::{
     validate_folder_path,
 };
 use crate::folder_picker::FolderPickOutcome;
+use crate::text_edit::TextEdit;
 use crate::type_guard::TypeBlock;
 use crate::usage_bridge::{
     agy_popover_equal, concise_agy_error_label, persisted_quota_cache_to_usage, quota_states_equal,
@@ -888,13 +889,7 @@ pub struct AppModel {
     pub recent_sessions: Vec<RecentSession>,
     pub clean_exit_previous: bool,
     pub unexpected_shutdown: bool,
-    pub ministur_input: String,
-    /// UTF-8 byte cursor position inside `ministur_input`.
-    pub ministur_cursor: usize,
-    /// Optional UTF-8 byte selection anchor inside `ministur_input` (for Shift-select / Ctrl+A).
-    pub ministur_selection_anchor: Option<usize>,
-    /// Bounded undo stack `(text, cursor)` for local Ministür composer editing (`Ctrl+Z`).
-    ministur_undo: Vec<(String, usize)>,
+    pub composer: TextEdit,
     /// Staged image/file attachments displayed as removable chips inside the Ministür composer.
     pub ministur_attachments: Vec<ade_ui::sample::MinisturAttachment>,
     #[cfg(test)]
@@ -1055,10 +1050,7 @@ impl AppModel {
             recent_sessions: Vec::new(),
             clean_exit_previous: true,
             unexpected_shutdown: false,
-            ministur_input: String::new(),
-            ministur_cursor: 0,
-            ministur_selection_anchor: None,
-            ministur_undo: Vec::new(),
+            composer: TextEdit::default(),
             ministur_attachments: Vec::new(),
             #[cfg(test)]
             paste_dir_override: None,
@@ -1230,7 +1222,7 @@ impl AppModel {
                         .is_some_and(|session| session.info.agent != ProcessAgent::Shell);
                 if ministur_active {
                     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-                    self.ministur_insert_text(&normalized);
+                    self.composer.insert(&normalized);
                     self.sync_ui();
                     return Effects::damage(DamageKind::Chrome);
                 }
@@ -3186,13 +3178,13 @@ impl AppModel {
         let Some(text) = text.filter(|_| self.active_session == Some(id)) else {
             return;
         };
-        if self.ministur_input.is_empty() {
-            self.ministur_input = text;
+        if self.composer.text.is_empty() {
+            self.composer.text = text;
         } else {
-            self.ministur_input = format!("{text}\n{}", self.ministur_input);
+            self.composer.text = format!("{text}\n{}", self.composer.text);
         }
-        self.ministur_cursor = self.ministur_input.len();
-        self.ministur_selection_anchor = None;
+        self.composer.cursor = self.composer.text.len();
+        self.composer.anchor = None;
     }
 
     /// Takes back the message that waits for `id`.
@@ -3285,13 +3277,13 @@ impl AppModel {
     }
 
     /// Stage a Ministür message for reliable delivery:
-    /// 1. If the session is dead/unavailable, preserve `ministur_input` and show a warning toast.
+    /// 1. If the session is dead/unavailable, preserve the typed text and show a warning toast.
     /// 2. If the agent is still booting or asks something, queue the message and say so until it can
     ///    take it (or restore the draft when it never gets ready).
     /// 3. Once ready, send the message body wrapped in bracketed paste (`ESC[200~…ESC[201~`),
     ///    then send `\r` in a SEPARATE write after `submit_cr_delay` (default 75 ms).
     pub fn submit_ministur_input(&mut self) -> DamageKind {
-        if self.ministur_input.trim().is_empty() && self.ministur_attachments.is_empty() {
+        if self.composer.text.trim().is_empty() && self.ministur_attachments.is_empty() {
             return DamageKind::None;
         }
         let Some(id) = self.active_session else {
@@ -3339,10 +3331,10 @@ impl AppModel {
             return DamageKind::Chrome;
         }
 
-        let typed = std::mem::take(&mut self.ministur_input);
-        self.ministur_cursor = 0;
-        self.ministur_selection_anchor = None;
-        self.ministur_undo.clear();
+        let typed = std::mem::take(&mut self.composer.text);
+        self.composer.cursor = 0;
+        self.composer.anchor = None;
+        self.composer.history.clear();
         let attachments = std::mem::take(&mut self.ministur_attachments);
         let mut parts: Vec<String> = attachments
             .iter()
@@ -3363,9 +3355,9 @@ impl AppModel {
             }
             Ok(_) => {}
             Err(_) => {
-                self.ministur_input = typed;
-                self.ministur_cursor = self.ministur_input.len();
-                self.ministur_selection_anchor = None;
+                self.composer.text = typed;
+                self.composer.cursor = self.composer.text.len();
+                self.composer.anchor = None;
                 self.ministur_attachments = attachments;
                 self.ui.toast = Some(Toast {
                     title: "Mesaj gönderilemedi".into(),
@@ -4073,10 +4065,10 @@ impl AppModel {
                             folder: (!session_folder.is_empty()).then_some(session_folder),
                         });
                     }
-                    if !self.ministur_input.is_empty() {
-                        data.composer_text = Some(self.ministur_input.clone());
-                        data.composer_cursor = Some(self.ministur_cursor.min(self.ministur_input.len()));
-                        data.composer_selection = self.ministur_selection_range();
+                    if !self.composer.text.is_empty() {
+                        data.composer_text = Some(self.composer.text.clone());
+                        data.composer_cursor = Some(self.composer.cursor.min(self.composer.text.len()));
+                        data.composer_selection = self.composer.selection_range();
                     }
                     data.zoom = self.settings.terminal_font_scale();
                     if let Some(label) = crate::model_info::model_effort_label(agent_kind, &snap.raw_text) {
@@ -4093,7 +4085,7 @@ impl AppModel {
                                 | MinisturBlock::Thinking(_)
                         )
                     });
-                    if has_real_messages && !busy && self.ministur_input.is_empty() {
+                    if has_real_messages && !busy && self.composer.text.is_empty() {
                         data.quick_replies = QUICK_REPLIES.iter().map(|s| (*s).to_owned()).collect();
                     }
                     data.attachments = self.ministur_attachments.clone();
@@ -4836,12 +4828,12 @@ impl AppModel {
                             });
                         } else {
                             let formatted = crate::clipboard::format_path_for_agent(agent, &path);
-                            if !self.ministur_input.is_empty() && !self.ministur_input.ends_with([' ', '\n']) {
-                                self.ministur_input.push(' ');
+                            if !self.composer.text.is_empty() && !self.composer.text.ends_with([' ', '\n']) {
+                                self.composer.text.push(' ');
                             }
-                            self.ministur_input.push_str(&formatted);
-                            self.ministur_cursor = self.ministur_input.len();
-                            self.ministur_selection_anchor = None;
+                            self.composer.text.push_str(&formatted);
+                            self.composer.cursor = self.composer.text.len();
+                            self.composer.anchor = None;
                             self.ui.toast = Some(Toast {
                                 title: "Dosya yolu eklendi".into(),
                                 body: None,
@@ -6699,15 +6691,15 @@ impl AppModel {
                 .and_then(|id| self.manager.session(id))
                 .is_some_and(|session| session.info.agent != ProcessAgent::Shell);
         if ministur_active {
-            // Windows AltGr (`Ctrl+Alt` + printable non-control char like `@`, `{`, `}`, `[`, `]`, `\`, `€`, `|`)
-            if mods.ctrl
-                && mods.alt
-                && let Some(value) =
-                    text.filter(|v| !v.is_empty() && !v.chars().any(char::is_control))
-            {
-                self.ministur_insert_text(value);
-                self.sync_ui();
-                return Effects::damage(DamageKind::Chrome);
+            if let Some(edited) = self.composer.key(&key, text, mods) {
+                if edited.redraw {
+                    self.sync_ui();
+                }
+                return Effects {
+                    damage: if edited.redraw { DamageKind::Chrome } else { DamageKind::None },
+                    copy_text: edited.copy,
+                    ..Effects::default()
+                };
             }
             if mods.ctrl && !mods.alt {
                 if matches!(&key, AppKey::Char(c) if c.eq_ignore_ascii_case("v")) {
@@ -6717,50 +6709,7 @@ impl AppModel {
                         ..Effects::default()
                     };
                 }
-                if matches!(&key, AppKey::Char(c) if c.eq_ignore_ascii_case("a")) && !mods.shift {
-                    self.ministur_select_all();
-                    self.sync_ui();
-                    return Effects::damage(DamageKind::Chrome);
-                }
-                if !mods.shift {
-                    let kill = if matches!(&key, AppKey::Char(c) if c.eq_ignore_ascii_case("u")) {
-                        Some(self.ministur_kill_line(false))
-                    } else if matches!(&key, AppKey::Char(c) if c.eq_ignore_ascii_case("k")) {
-                        Some(self.ministur_kill_line(true))
-                    } else if matches!(&key, AppKey::Char(c) if c.eq_ignore_ascii_case("w")) {
-                        Some(self.ministur_delete_prev_word())
-                    } else {
-                        None
-                    };
-                    if let Some(changed) = kill {
-                        if changed {
-                            self.sync_ui();
-                            return Effects::damage(DamageKind::Chrome);
-                        }
-                        return Effects::damage(DamageKind::None);
-                    }
-                }
-                if matches!(&key, AppKey::Char(c) if c.eq_ignore_ascii_case("z")) && !mods.shift {
-                    if self.ministur_undo_last() {
-                        self.sync_ui();
-                        return Effects::damage(DamageKind::Chrome);
-                    }
-                    return Effects::damage(DamageKind::None);
-                }
-                if matches!(&key, AppKey::Char(c) if c.eq_ignore_ascii_case("c"))
-                    && !mods.shift
-                    && let Some(sel) = self.ministur_selected_text()
-                {
-                    return Effects {
-                        damage: DamageKind::None,
-                        copy_text: Some(sel),
-                        ..Effects::default()
-                    };
-                }
-                if matches!(&key, AppKey::Char(c) if c.eq_ignore_ascii_case("c"))
-                    && !mods.shift
-                    && self.ministur_selection_range().is_none()
-                {
+                if matches!(&key, AppKey::Char(c) if c.eq_ignore_ascii_case("c")) && !mods.shift {
                     // No selection: Ctrl+C is the agent's interrupt.
                     return Effects {
                         damage: DamageKind::None,
@@ -6768,22 +6717,11 @@ impl AppModel {
                         ..Effects::default()
                     };
                 }
-                if matches!(&key, AppKey::Char(c) if c.eq_ignore_ascii_case("x"))
-                    && !mods.shift
-                    && let Some(sel) = self.ministur_cut_selection()
-                {
-                    self.sync_ui();
-                    return Effects {
-                        damage: DamageKind::Chrome,
-                        copy_text: Some(sel),
-                        ..Effects::default()
-                    };
-                }
             }
             // With an empty composer these keys belong to the agent TUI (answer a prompt, interrupt,
             // cycle the permission mode), so they are forwarded instead of swallowed.
             let composer_empty =
-                self.ministur_input.is_empty() && self.ministur_attachments.is_empty();
+                self.composer.text.is_empty() && self.ministur_attachments.is_empty();
             let forward = Effects {
                 damage: DamageKind::None,
                 forward_terminal_key: true,
@@ -6799,92 +6737,9 @@ impl AppModel {
                 AppKey::Tab if mods.shift && !mods.ctrl && !mods.alt => {
                     return forward;
                 }
-                AppKey::Enter if (mods.ctrl || mods.shift) && !mods.alt => {
-                    self.ministur_insert_text("\n");
-                    self.sync_ui();
-                    return Effects::damage(DamageKind::Chrome);
-                }
                 AppKey::Enter if !mods.alt => {
                     let dmg = self.submit_ministur_input();
                     return Effects::damage(dmg);
-                }
-                AppKey::Backspace if mods.ctrl || mods.alt => {
-                    if self.ministur_delete_prev_word() {
-                        self.sync_ui();
-                        return Effects::damage(DamageKind::Chrome);
-                    }
-                    return Effects::damage(DamageKind::None);
-                }
-                AppKey::Backspace => {
-                    if self.ministur_backspace() {
-                        self.sync_ui();
-                        return Effects::damage(DamageKind::Chrome);
-                    }
-                    return Effects::damage(DamageKind::None);
-                }
-                AppKey::Delete if mods.ctrl || mods.alt => {
-                    if self.ministur_delete_next_word() {
-                        self.sync_ui();
-                        return Effects::damage(DamageKind::Chrome);
-                    }
-                    return Effects::damage(DamageKind::None);
-                }
-                AppKey::Delete => {
-                    if self.ministur_delete_forward() {
-                        self.sync_ui();
-                        return Effects::damage(DamageKind::Chrome);
-                    }
-                    return Effects::damage(DamageKind::None);
-                }
-                AppKey::Left if !mods.alt => {
-                    self.ministur_move_left(mods.ctrl, mods.shift);
-                    self.sync_ui();
-                    return Effects::damage(DamageKind::Chrome);
-                }
-                AppKey::Right if !mods.alt => {
-                    self.ministur_move_right(mods.ctrl, mods.shift);
-                    self.sync_ui();
-                    return Effects::damage(DamageKind::Chrome);
-                }
-                AppKey::Up if !mods.alt && !self.ministur_input.is_empty() => {
-                    if mods.ctrl {
-                        self.ministur_set_cursor(0, mods.shift);
-                    } else {
-                        self.ministur_move_vertical(false, mods.shift);
-                    }
-                    self.sync_ui();
-                    return Effects::damage(DamageKind::Chrome);
-                }
-                AppKey::Down if !mods.alt && !self.ministur_input.is_empty() => {
-                    if mods.ctrl {
-                        self.ministur_set_cursor(usize::MAX, mods.shift);
-                    } else {
-                        self.ministur_move_vertical(true, mods.shift);
-                    }
-                    self.sync_ui();
-                    return Effects::damage(DamageKind::Chrome);
-                }
-                AppKey::Home if !mods.ctrl && !mods.alt => {
-                    self.ministur_move_line_home(mods.shift);
-                    self.sync_ui();
-                    return Effects::damage(DamageKind::Chrome);
-                }
-                AppKey::End if !mods.ctrl && !mods.alt => {
-                    self.ministur_move_line_end(mods.shift);
-                    self.sync_ui();
-                    return Effects::damage(DamageKind::Chrome);
-                }
-                AppKey::Space if !mods.ctrl && !mods.alt => {
-                    self.ministur_insert_text(" ");
-                    self.sync_ui();
-                    return Effects::damage(DamageKind::Chrome);
-                }
-                AppKey::Char(_) if !mods.ctrl && !mods.alt => {
-                    if let Some(value) = text.filter(|value| !value.chars().any(char::is_control)) {
-                        self.ministur_insert_text(value);
-                        self.sync_ui();
-                        return Effects::damage(DamageKind::Chrome);
-                    }
                 }
                 AppKey::PageUp if !mods.ctrl && !mods.alt => {
                     if let Some(sid) = self.active_session {
@@ -7363,432 +7218,6 @@ impl AppModel {
         }
         Some(out)
     }
-
-    fn ministur_clamp_cursor(&mut self) {
-        let len = self.ministur_input.len();
-        let mut cur = self.ministur_cursor.min(len);
-        while cur > 0 && !self.ministur_input.is_char_boundary(cur) {
-            cur -= 1;
-        }
-        self.ministur_cursor = cur;
-        if let Some(mut anchor) = self.ministur_selection_anchor {
-            anchor = anchor.min(len);
-            while anchor > 0 && !self.ministur_input.is_char_boundary(anchor) {
-                anchor -= 1;
-            }
-            self.ministur_selection_anchor = (anchor != cur).then_some(anchor);
-        }
-    }
-
-    fn ministur_selection_range(&self) -> Option<(usize, usize)> {
-        let len = self.ministur_input.len();
-        let cur = self.ministur_cursor.min(len);
-        let anchor = self.ministur_selection_anchor?.min(len);
-        if anchor == cur
-            || !self.ministur_input.is_char_boundary(cur)
-            || !self.ministur_input.is_char_boundary(anchor)
-        {
-            return None;
-        }
-        Some(if anchor < cur {
-            (anchor, cur)
-        } else {
-            (cur, anchor)
-        })
-    }
-
-    fn ministur_push_undo(&mut self) {
-        const MAX_UNDO: usize = 64;
-        if self.ministur_undo.len() >= MAX_UNDO {
-            self.ministur_undo.remove(0);
-        }
-        self.ministur_undo
-            .push((self.ministur_input.clone(), self.ministur_cursor));
-    }
-
-    fn ministur_delete_selection_inner(&mut self) -> bool {
-        let Some((start, end)) = self.ministur_selection_range() else {
-            return false;
-        };
-        self.ministur_input.drain(start..end);
-        self.ministur_cursor = start;
-        self.ministur_selection_anchor = None;
-        true
-    }
-
-    fn ministur_insert_text(&mut self, value: &str) {
-        if value.is_empty() {
-            return;
-        }
-        self.ministur_clamp_cursor();
-        self.ministur_push_undo();
-        let _ = self.ministur_delete_selection_inner();
-        let pos = self.ministur_cursor;
-        self.ministur_input.insert_str(pos, value);
-        self.ministur_cursor = pos + value.len();
-        self.ministur_selection_anchor = None;
-    }
-
-    fn ministur_backspace(&mut self) -> bool {
-        self.ministur_clamp_cursor();
-        if self.ministur_selection_range().is_some() {
-            self.ministur_push_undo();
-            return self.ministur_delete_selection_inner();
-        }
-        if self.ministur_cursor == 0 {
-            return false;
-        }
-        let Some((prev, _)) = self.ministur_input[..self.ministur_cursor]
-            .char_indices()
-            .next_back()
-        else {
-            return false;
-        };
-        self.ministur_push_undo();
-        self.ministur_input.drain(prev..self.ministur_cursor);
-        self.ministur_cursor = prev;
-        self.ministur_selection_anchor = None;
-        true
-    }
-
-    fn ministur_delete_forward(&mut self) -> bool {
-        self.ministur_clamp_cursor();
-        if self.ministur_selection_range().is_some() {
-            self.ministur_push_undo();
-            return self.ministur_delete_selection_inner();
-        }
-        if self.ministur_cursor >= self.ministur_input.len() {
-            return false;
-        }
-        let Some(ch) = self.ministur_input[self.ministur_cursor..].chars().next() else {
-            return false;
-        };
-        let end = self.ministur_cursor + ch.len_utf8();
-        self.ministur_push_undo();
-        self.ministur_input.drain(self.ministur_cursor..end);
-        self.ministur_selection_anchor = None;
-        true
-    }
-
-    fn ministur_delete_prev_word(&mut self) -> bool {
-        self.ministur_clamp_cursor();
-        if self.ministur_selection_range().is_some() {
-            self.ministur_push_undo();
-            return self.ministur_delete_selection_inner();
-        }
-        if self.ministur_cursor == 0 {
-            return false;
-        }
-        let start = prev_word_boundary(&self.ministur_input, self.ministur_cursor);
-        if start >= self.ministur_cursor {
-            return false;
-        }
-        self.ministur_push_undo();
-        self.ministur_input.drain(start..self.ministur_cursor);
-        self.ministur_cursor = start;
-        self.ministur_selection_anchor = None;
-        true
-    }
-
-    fn ministur_delete_next_word(&mut self) -> bool {
-        self.ministur_clamp_cursor();
-        if self.ministur_selection_range().is_some() {
-            self.ministur_push_undo();
-            return self.ministur_delete_selection_inner();
-        }
-        if self.ministur_cursor >= self.ministur_input.len() {
-            return false;
-        }
-        let end = next_word_boundary(&self.ministur_input, self.ministur_cursor);
-        if end <= self.ministur_cursor {
-            return false;
-        }
-        self.ministur_push_undo();
-        self.ministur_input.drain(self.ministur_cursor..end);
-        self.ministur_selection_anchor = None;
-        true
-    }
-
-    fn ministur_move_left(&mut self, by_word: bool, extend_selection: bool) {
-        self.ministur_clamp_cursor();
-        if !extend_selection {
-            if let Some((start, _)) = self.ministur_selection_range()
-                && !by_word
-            {
-                self.ministur_cursor = start;
-                self.ministur_selection_anchor = None;
-                return;
-            }
-            self.ministur_selection_anchor = None;
-        } else if self.ministur_selection_anchor.is_none() {
-            self.ministur_selection_anchor = Some(self.ministur_cursor);
-        }
-        self.ministur_cursor = if by_word {
-            prev_word_boundary(&self.ministur_input, self.ministur_cursor)
-        } else {
-            self.ministur_input[..self.ministur_cursor]
-                .char_indices()
-                .next_back()
-                .map_or(0, |(idx, _)| idx)
-        };
-        if self.ministur_selection_anchor == Some(self.ministur_cursor) {
-            self.ministur_selection_anchor = None;
-        }
-    }
-
-    fn ministur_move_right(&mut self, by_word: bool, extend_selection: bool) {
-        self.ministur_clamp_cursor();
-        if !extend_selection {
-            if let Some((_, end)) = self.ministur_selection_range()
-                && !by_word
-            {
-                self.ministur_cursor = end;
-                self.ministur_selection_anchor = None;
-                return;
-            }
-            self.ministur_selection_anchor = None;
-        } else if self.ministur_selection_anchor.is_none() {
-            self.ministur_selection_anchor = Some(self.ministur_cursor);
-        }
-        self.ministur_cursor = if by_word {
-            next_word_boundary(&self.ministur_input, self.ministur_cursor)
-        } else {
-            self.ministur_input[self.ministur_cursor..]
-                .chars()
-                .next()
-                .map_or(self.ministur_input.len(), |c| {
-                    self.ministur_cursor + c.len_utf8()
-                })
-        };
-        if self.ministur_selection_anchor == Some(self.ministur_cursor) {
-            self.ministur_selection_anchor = None;
-        }
-    }
-
-    fn ministur_move_line_home(&mut self, extend_selection: bool) {
-        self.ministur_clamp_cursor();
-        if extend_selection {
-            if self.ministur_selection_anchor.is_none() {
-                self.ministur_selection_anchor = Some(self.ministur_cursor);
-            }
-        } else {
-            self.ministur_selection_anchor = None;
-        }
-        let line_start = self.ministur_input[..self.ministur_cursor]
-            .rfind('\n')
-            .map_or(0, |idx| idx + 1);
-        self.ministur_cursor = line_start;
-        if self.ministur_selection_anchor == Some(self.ministur_cursor) {
-            self.ministur_selection_anchor = None;
-        }
-    }
-
-    fn ministur_move_line_end(&mut self, extend_selection: bool) {
-        self.ministur_clamp_cursor();
-        if extend_selection {
-            if self.ministur_selection_anchor.is_none() {
-                self.ministur_selection_anchor = Some(self.ministur_cursor);
-            }
-        } else {
-            self.ministur_selection_anchor = None;
-        }
-        let line_end = self.ministur_input[self.ministur_cursor..]
-            .find('\n')
-            .map_or(self.ministur_input.len(), |rel| self.ministur_cursor + rel);
-        self.ministur_cursor = line_end;
-        if self.ministur_selection_anchor == Some(self.ministur_cursor) {
-            self.ministur_selection_anchor = None;
-        }
-    }
-
-    /// Move the caret to `target`, optionally extending the selection.
-    fn ministur_set_cursor(&mut self, target: usize, extend_selection: bool) {
-        self.ministur_clamp_cursor();
-        if extend_selection {
-            if self.ministur_selection_anchor.is_none() {
-                self.ministur_selection_anchor = Some(self.ministur_cursor);
-            }
-        } else {
-            self.ministur_selection_anchor = None;
-        }
-        self.ministur_cursor = target.min(self.ministur_input.len());
-        while self.ministur_cursor > 0 && !self.ministur_input.is_char_boundary(self.ministur_cursor) {
-            self.ministur_cursor -= 1;
-        }
-        if self.ministur_selection_anchor == Some(self.ministur_cursor) {
-            self.ministur_selection_anchor = None;
-        }
-    }
-
-    /// Up / Down between the composer's logical (newline separated) lines, keeping the column.
-    /// On the first line Up goes to the very start, on the last line Down goes to the very end.
-    fn ministur_move_vertical(&mut self, down: bool, extend_selection: bool) {
-        self.ministur_clamp_cursor();
-        let text = &self.ministur_input;
-        let line_start = text[..self.ministur_cursor].rfind('\n').map_or(0, |i| i + 1);
-        let col = text[line_start..self.ministur_cursor].chars().count();
-        let target = if down {
-            match text[self.ministur_cursor..].find('\n') {
-                None => text.len(),
-                Some(rel) => {
-                    let next_start = self.ministur_cursor + rel + 1;
-                    let next_end = text[next_start..].find('\n').map_or(text.len(), |r| next_start + r);
-                    text[next_start..next_end]
-                        .char_indices()
-                        .nth(col)
-                        .map_or(next_end, |(i, _)| next_start + i)
-                }
-            }
-        } else if line_start == 0 {
-            0
-        } else {
-            let prev_end = line_start - 1;
-            let prev_start = text[..prev_end].rfind('\n').map_or(0, |i| i + 1);
-            text[prev_start..prev_end]
-                .char_indices()
-                .nth(col)
-                .map_or(prev_end, |(i, _)| prev_start + i)
-        };
-        self.ministur_set_cursor(target, extend_selection);
-    }
-
-    /// Ctrl+U / Ctrl+K: delete from the caret back to the line start / forward to the line end.
-    fn ministur_kill_line(&mut self, to_end: bool) -> bool {
-        self.ministur_clamp_cursor();
-        if self.ministur_selection_range().is_some() {
-            return self.ministur_backspace();
-        }
-        let text = &self.ministur_input;
-        let (start, end) = if to_end {
-            let line_end = text[self.ministur_cursor..]
-                .find('\n')
-                .map_or(text.len(), |rel| self.ministur_cursor + rel);
-            // At the end of a line Ctrl+K joins with the next line.
-            (self.ministur_cursor, if line_end == self.ministur_cursor { (line_end + 1).min(text.len()) } else { line_end })
-        } else {
-            (text[..self.ministur_cursor].rfind('\n').map_or(0, |i| i + 1), self.ministur_cursor)
-        };
-        if start >= end {
-            return false;
-        }
-        self.ministur_push_undo();
-        self.ministur_input.drain(start..end);
-        self.ministur_cursor = start;
-        self.ministur_selection_anchor = None;
-        true
-    }
-
-    fn ministur_select_all(&mut self) {
-        if self.ministur_input.is_empty() {
-            self.ministur_cursor = 0;
-            self.ministur_selection_anchor = None;
-        } else {
-            self.ministur_selection_anchor = Some(0);
-            self.ministur_cursor = self.ministur_input.len();
-        }
-    }
-
-    fn ministur_undo_last(&mut self) -> bool {
-        let Some((prev_text, prev_cursor)) = self.ministur_undo.pop() else {
-            return false;
-        };
-        self.ministur_input = prev_text;
-        self.ministur_cursor = prev_cursor;
-        self.ministur_selection_anchor = None;
-        self.ministur_clamp_cursor();
-        true
-    }
-
-    fn ministur_selected_text(&self) -> Option<String> {
-        self.ministur_selection_range()
-            .map(|(start, end)| self.ministur_input[start..end].to_owned())
-    }
-
-    fn ministur_cut_selection(&mut self) -> Option<String> {
-        self.ministur_clamp_cursor();
-        let selected = self.ministur_selected_text()?;
-        self.ministur_push_undo();
-        let _ = self.ministur_delete_selection_inner();
-        Some(selected)
-    }
-}
-
-fn is_word_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_'
-}
-
-fn prev_word_boundary(s: &str, pos: usize) -> usize {
-    let mut pos = pos.min(s.len());
-    while pos > 0 && !s.is_char_boundary(pos) {
-        pos -= 1;
-    }
-    if pos == 0 {
-        return 0;
-    }
-    let chars: Vec<(usize, char)> = s[..pos].char_indices().collect();
-    let mut idx = chars.len();
-    // If right after a newline, stop immediately before that newline so a single Ctrl+Backspace
-    // joins lines cleanly instead of eating the previous line's last word too.
-    if idx > 0 && chars[idx - 1].1 == '\n' {
-        return chars[idx - 1].0;
-    }
-    // 1. Skip trailing horizontal whitespace (spaces / tabs).
-    while idx > 0 && matches!(chars[idx - 1].1, ' ' | '\t') {
-        idx -= 1;
-    }
-    if idx == 0 {
-        return 0;
-    }
-    if chars[idx - 1].1 == '\n' {
-        return chars[idx].0;
-    }
-    // 2. Skip one contiguous run of either word chars (Unicode alphanumeric / '_') or punctuation.
-    if is_word_char(chars[idx - 1].1) {
-        while idx > 0 && is_word_char(chars[idx - 1].1) {
-            idx -= 1;
-        }
-    } else {
-        while idx > 0 && !is_word_char(chars[idx - 1].1) && !chars[idx - 1].1.is_whitespace() {
-            idx -= 1;
-        }
-    }
-    chars.get(idx).map_or(pos, |&(byte_idx, _)| byte_idx)
-}
-
-fn next_word_boundary(s: &str, pos: usize) -> usize {
-    let mut pos = pos.min(s.len());
-    while pos > 0 && !s.is_char_boundary(pos) {
-        pos -= 1;
-    }
-    if pos >= s.len() {
-        return s.len();
-    }
-    let chars: Vec<(usize, char)> = s[pos..].char_indices().collect();
-    let mut idx = 0usize;
-    if chars[idx].1 == '\n' {
-        return pos + chars[idx].1.len_utf8();
-    }
-    while idx < chars.len() && matches!(chars[idx].1, ' ' | '\t') {
-        idx += 1;
-    }
-    if idx >= chars.len() {
-        return s.len();
-    }
-    if chars[idx].1 == '\n' {
-        return pos + chars[idx].0;
-    }
-    if is_word_char(chars[idx].1) {
-        while idx < chars.len() && is_word_char(chars[idx].1) {
-            idx += 1;
-        }
-    } else {
-        while idx < chars.len() && !is_word_char(chars[idx].1) && !chars[idx].1.is_whitespace() {
-            idx += 1;
-        }
-    }
-    chars
-        .get(idx)
-        .map_or(s.len(), |&(rel_byte, _)| pos + rel_byte)
 }
 
 #[cfg(test)]
@@ -7801,25 +7230,25 @@ mod tests {
     #[test]
     fn ministur_composer_vertical_navigation_kill_line_and_cursor_data() {
         let mut model = AppModel::new(Arc::new(|| {}));
-        model.ministur_input = "abc\ndefgh\nij".into();
-        model.ministur_cursor = 6; // "de|fgh"
-        model.ministur_move_vertical(false, false);
-        assert_eq!(model.ministur_cursor, 2, "Up keeps the column (ab|c)");
-        model.ministur_move_vertical(false, false);
-        assert_eq!(model.ministur_cursor, 0, "Up on the first line goes to the start");
-        model.ministur_move_vertical(true, false);
-        assert_eq!(model.ministur_cursor, 4, "Down keeps column 0 on the next line");
-        model.ministur_move_vertical(true, false);
-        model.ministur_move_vertical(true, false);
-        assert_eq!(model.ministur_cursor, model.ministur_input.len(), "Down on the last line goes to the end");
-        model.ministur_set_cursor(0, true);
-        assert_eq!(model.ministur_selection_range(), Some((0, 12)));
-        model.ministur_set_cursor(8, false);
-        assert!(model.ministur_selection_range().is_none());
-        assert!(model.ministur_kill_line(false));
-        assert_eq!(model.ministur_input, "abc\nh\nij");
-        assert!(model.ministur_kill_line(true));
-        assert_eq!(model.ministur_input, "abc\n\nij");
+        model.composer.text = "abc\ndefgh\nij".into();
+        model.composer.cursor = 6; // "de|fgh"
+        model.composer.move_vertical(false, false);
+        assert_eq!(model.composer.cursor, 2, "Up keeps the column (ab|c)");
+        model.composer.move_vertical(false, false);
+        assert_eq!(model.composer.cursor, 0, "Up on the first line goes to the start");
+        model.composer.move_vertical(true, false);
+        assert_eq!(model.composer.cursor, 4, "Down keeps column 0 on the next line");
+        model.composer.move_vertical(true, false);
+        model.composer.move_vertical(true, false);
+        assert_eq!(model.composer.cursor, model.composer.text.len(), "Down on the last line goes to the end");
+        model.composer.set_cursor(0, true);
+        assert_eq!(model.composer.selection_range(), Some((0, 12)));
+        model.composer.set_cursor(8, false);
+        assert!(model.composer.selection_range().is_none());
+        assert!(model.composer.kill_line(false));
+        assert_eq!(model.composer.text, "abc\nh\nij");
+        assert!(model.composer.kill_line(true));
+        assert_eq!(model.composer.text, "abc\n\nij");
     }
 
     #[test]
@@ -8375,8 +7804,8 @@ mod tests {
         let ctrl = KeyMods { ctrl: true, ..KeyMods::default() };
         assert!(press(&mut model, AppKey::Char("c".into()), ctrl).forward_terminal_key);
         // With a draft the same keys edit / send the composer instead of reaching the agent.
-        model.ministur_input = "merhaba".into();
-        model.ministur_cursor = model.ministur_input.len();
+        model.composer.text = "merhaba".into();
+        model.composer.cursor = model.composer.text.len();
         assert!(
             !press(&mut model, AppKey::Enter, KeyMods::default()).forward_terminal_key,
             "Enter with a draft sends the message, it is not forwarded as a bare key"
@@ -11086,7 +10515,7 @@ mod tests {
         }
 
         pub(super) fn send(&mut self, text: &str) {
-            self.model.ministur_input = text.into();
+            self.model.composer.text = text.into();
             self.model.submit_ministur_input();
         }
 
@@ -11107,7 +10536,7 @@ mod tests {
         let idle = "● Tamam.\n────\n❯\n────\n? for shortcuts";
         f.show(asks);
         f.send("devam et");
-        assert!(f.model.ministur_input.is_empty());
+        assert!(f.model.composer.text.is_empty());
         f.pass(75);
         // An open question has no time limit.
         f.pass(60_000);
@@ -11381,12 +10810,12 @@ mod tests {
         let mut f = FakeAgent::new(ProcessAgent::Agy);
         f.show(ASKS);
         f.send("devam et");
-        f.model.ministur_input = "yeni taslak".into();
+        f.model.composer.text = "yeni taslak".into();
         f.model.reduce(AppEvent::Hit {
             target: HitTarget::MinisturCancelQueued,
             pointer_logical: (0.0, 0.0),
         });
-        assert_eq!(f.model.ministur_input, "devam et\nyeni taslak");
+        assert_eq!(f.model.composer.text, "devam et\nyeni taslak");
         f.show(IDLE);
         f.pass(20);
         f.pass(5_000);
@@ -11401,10 +10830,10 @@ mod tests {
         model.settings.view_mode = PersistedViewMode::Ministur;
 
         // 1. No active session -> draft is preserved & warning toast shown
-        model.ministur_input = "kaybolmamali".into();
+        model.composer.text = "kaybolmamali".into();
         let dmg = model.submit_ministur_input();
         assert_eq!(dmg, DamageKind::Chrome);
-        assert_eq!(model.ministur_input, "kaybolmamali");
+        assert_eq!(model.composer.text, "kaybolmamali");
         assert!(
             model
                 .ui
@@ -11437,7 +10866,7 @@ mod tests {
             let mut term = term_arc.lock();
             proc.advance(&mut *term, b"\x1b[2J\x1b[HDo you trust the files in this folder?\r\n");
         }
-        model.ministur_input = "ilk mesaj".into();
+        model.composer.text = "ilk mesaj".into();
         model.submit_ministur_input();
         assert!(model.submit_next_due().is_some());
         if let MainContent::Ministur(data) = &model.ui.content {
@@ -11453,7 +10882,7 @@ mod tests {
         model.set_activity_clock_for_test(Some(t_timeout));
         assert!(model.tick_ministur_submit_if_due(t_timeout));
         assert_eq!(
-            model.ministur_input, "ilk mesaj",
+            model.composer.text, "ilk mesaj",
             "timed-out submission must restore message into composer"
         );
         assert!(model.submit_next_due().is_none());
@@ -11538,7 +10967,7 @@ while ($sw.ElapsedMilliseconds -lt 12000 -and $chunks -lt 16) {{\n\
         });
 
         // Submit immediately while fake TUI is still booting (Loading -> queued!)
-        model.ministur_input = "ilk satir\nikinci satir".into();
+        model.composer.text = "ilk satir\nikinci satir".into();
         model.submit_ministur_input();
         assert!(
             model.submit_next_due().is_some(),
@@ -11613,11 +11042,11 @@ while ($sw.ElapsedMilliseconds -lt 12000 -and $chunks -lt 16) {{\n\
         });
         assert!(eff.request_paste, "Ctrl+V in Ministür must request paste");
 
-        // 2. Pasting text appends to ministur_input
+        // 2. Pasting text appends to the composer
         model.reduce(AppEvent::PasteContent(
             crate::clipboard::ClipboardContent::Text("merhaba pano".into()),
         ));
-        assert_eq!(model.ministur_input, "merhaba pano");
+        assert_eq!(model.composer.text, "merhaba pano");
 
         // 3. Pasting image saves PNG to paste_dir, attaches removable chip, shows toast
         model.reduce(AppEvent::PasteContent(
@@ -12253,7 +11682,7 @@ while ($sw.ElapsedMilliseconds -lt 12000 -and $chunks -lt 16) {{\n\
             assert!(!model.ui.picker.open, "AltGr must never open picker");
             assert!(!model.ui.search_focused, "AltGr must never focus search");
         }
-        assert_eq!(model.ministur_input, "çalışan öykü şehri @{}\\€");
+        assert_eq!(model.composer.text, "çalışan öykü şehri @{}\\€");
 
         // 2. Repeated Ctrl+Backspace (simulating OS key repeat hold) deletes word-by-word cleanly
         model.reduce(AppEvent::KeyPress {
@@ -12261,19 +11690,19 @@ while ($sw.ElapsedMilliseconds -lt 12000 -and $chunks -lt 16) {{\n\
             text: None,
             mods: ctrl,
         });
-        assert_eq!(model.ministur_input, "çalışan öykü şehri ");
+        assert_eq!(model.composer.text, "çalışan öykü şehri ");
         model.reduce(AppEvent::KeyPress {
             key: AppKey::Backspace,
             text: None,
             mods: ctrl,
         });
-        assert_eq!(model.ministur_input, "çalışan öykü ");
+        assert_eq!(model.composer.text, "çalışan öykü ");
         model.reduce(AppEvent::KeyPress {
             key: AppKey::Backspace,
             text: None,
             mods: ctrl,
         });
-        assert_eq!(model.ministur_input, "çalışan ");
+        assert_eq!(model.composer.text, "çalışan ");
 
         // 3. Ctrl+Z undo restores previous state cleanly
         model.reduce(AppEvent::KeyPress {
@@ -12281,7 +11710,7 @@ while ($sw.ElapsedMilliseconds -lt 12000 -and $chunks -lt 16) {{\n\
             text: None,
             mods: ctrl,
         });
-        assert_eq!(model.ministur_input, "çalışan öykü ");
+        assert_eq!(model.composer.text, "çalışan öykü ");
 
         // 4. Ctrl+Enter inserts newline without submitting; Home/End navigate within line
         model.reduce(AppEvent::KeyPress {
@@ -12290,7 +11719,7 @@ while ($sw.ElapsedMilliseconds -lt 12000 -and $chunks -lt 16) {{\n\
             mods: ctrl,
         });
         type_str(&mut model, "ikinci satır");
-        assert_eq!(model.ministur_input, "çalışan öykü \nikinci satır");
+        assert_eq!(model.composer.text, "çalışan öykü \nikinci satır");
 
         // Home moves to start of second line; Ctrl+Delete deletes "ikinci"
         model.reduce(AppEvent::KeyPress {
@@ -12303,7 +11732,7 @@ while ($sw.ElapsedMilliseconds -lt 12000 -and $chunks -lt 16) {{\n\
             text: None,
             mods: ctrl,
         });
-        assert_eq!(model.ministur_input, "çalışan öykü \n satır");
+        assert_eq!(model.composer.text, "çalışan öykü \n satır");
 
         // 5. Shift+End selects remainder of second line; Ctrl+C copies, Ctrl+X cuts
         model.reduce(AppEvent::KeyPress {
@@ -12324,7 +11753,7 @@ while ($sw.ElapsedMilliseconds -lt 12000 -and $chunks -lt 16) {{\n\
             mods: ctrl,
         });
         assert_eq!(eff_cut.copy_text.as_deref(), Some(" satır"));
-        assert_eq!(model.ministur_input, "çalışan öykü \n");
+        assert_eq!(model.composer.text, "çalışan öykü \n");
 
         // 6. Ctrl+Left / Ctrl+Shift+Left selects previous word, typing replaces selection
         model.reduce(AppEvent::KeyPress {
@@ -12337,9 +11766,9 @@ while ($sw.ElapsedMilliseconds -lt 12000 -and $chunks -lt 16) {{\n\
             text: None,
             mods: ctrl_shift,
         });
-        assert_eq!(model.ministur_selected_text().as_deref(), Some("öykü "));
+        assert_eq!(model.composer.selected_text().as_deref(), Some("öykü "));
         type_str(&mut model, "şiir ");
-        assert_eq!(model.ministur_input, "çalışan şiir \n");
+        assert_eq!(model.composer.text, "çalışan şiir \n");
 
         // 7. Ctrl+A selects all and Backspace clears cleanly
         model.reduce(AppEvent::KeyPress {
@@ -12352,7 +11781,7 @@ while ($sw.ElapsedMilliseconds -lt 12000 -and $chunks -lt 16) {{\n\
             text: None,
             mods: none,
         });
-        assert!(model.ministur_input.is_empty());
+        assert!(model.composer.text.is_empty());
 
         // 8. Code view forwards repeated Ctrl+Backspace & AltGr without intercepting Ctrl+T/Ctrl+K
         model.settings.view_mode = PersistedViewMode::Code;

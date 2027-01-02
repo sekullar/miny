@@ -17,6 +17,7 @@ mod room_host;
 mod room_text;
 mod sound;
 mod transcript_ministur;
+mod text_edit;
 mod type_guard;
 mod updater;
 mod usage_bridge;
@@ -4306,7 +4307,7 @@ mod tests {
             mods: KeyMods::default(),
         });
 
-        assert_eq!(model.ministur_input, "satir 1\nsatir 2\nsatir 3");
+        assert_eq!(model.composer.text, "satir 1\nsatir 2\nsatir 3");
         match &model.ui.content {
             ade_ui::MainContent::Ministur(data) => {
                 assert_eq!(
@@ -4328,7 +4329,7 @@ mod tests {
             text: None,
             mods: KeyMods::default(),
         });
-        assert!(model.ministur_input.is_empty());
+        assert!(model.composer.text.is_empty());
 
         model.manager.clear();
     }
