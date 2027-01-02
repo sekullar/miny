@@ -11,8 +11,8 @@ use std::fmt;
 use ade_remote::json::{self, Value};
 
 use crate::gate::{
-    Child, ExternalRecord, GateState, MAX_ASKED_BY_CHARS, MAX_ASKERS, MAX_CHILD_TITLE_CHARS,
-    MAX_CHILDREN, MAX_RECORD_FILES, MAX_RECORDS, MAX_SUMMARY_CHARS,
+    Child, ExternalRecord, GateState, MAX_CHILD_TITLE_CHARS, MAX_CHILDREN, MAX_RECORD_FILES,
+    MAX_RECORDS, MAX_SUMMARY_CHARS, valid_askers,
 };
 use crate::handoff::{
     Handoff, HandoffState, HandoffStore, MAX_HANDOFF_RESULT_CHARS, MAX_HANDOFF_TITLE_CHARS,
@@ -68,7 +68,7 @@ impl Room {
     /// When the full room would exceed [`MAX_ROOM_BYTES`], the oldest messages are dropped first,
     /// followed by the oldest external request records if still needed.
     pub fn to_json(&self) -> String {
-        let skeleton = self.build_json_value(&[], &[], None);
+        let skeleton = self.build_json_value(&[], &[]);
         let base_len = json::to_string(&skeleton).len();
 
         let rec_lens: Vec<usize> = self
@@ -113,18 +113,9 @@ impl Room {
             };
 
         loop {
-            let min_kept_seq = if msg_start > 0 {
-                self.messages
-                    .get(msg_start)
-                    .map(|m| m.seq)
-                    .or(Some(u64::MAX))
-            } else {
-                None
-            };
             let val = self.build_json_value(
                 self.messages.get(msg_start..).unwrap_or(&[]),
                 self.gates.records.get(rec_start..).unwrap_or(&[]),
-                min_kept_seq,
             );
             let encoded = json::to_string(&val);
             if encoded.len() <= MAX_ROOM_BYTES {
@@ -285,26 +276,9 @@ impl Room {
             {
                 return Err(StoreError::Invalid);
             }
-            let external_tag_seq = req_u64(item, "external_tag_seq")?;
-            if external_tag_seq >= next_seq {
-                return Err(StoreError::Invalid);
-            }
             let external_upto = req_u64(item, "external_upto")?;
             if external_upto >= next_seq {
                 return Err(StoreError::Invalid);
-            }
-            let askers_arr = req_array(item, "external_askers")?;
-            if askers_arr.len() > MAX_ASKERS {
-                return Err(StoreError::Invalid);
-            }
-            let mut external_askers = Vec::with_capacity(askers_arr.len());
-            for entry in askers_arr {
-                let seq = req_u64(entry, "seq")?;
-                let name = req_str(entry, "name")?;
-                if seq == 0 || seq >= next_seq || name.chars().count() > MAX_ASKED_BY_CHARS {
-                    return Err(StoreError::Invalid);
-                }
-                external_askers.push((seq, name.to_owned()));
             }
             let mut granted_upto = req_u64(item, "granted_upto")?;
             if granted_upto >= next_seq {
@@ -315,24 +289,6 @@ impl Room {
             if matches!(kind, SeatKind::Agent(_)) && granted_upto > cursor {
                 pending_tag = Some(pending_tag.map_or(granted_upto, |p| p.max(granted_upto)));
                 granted_upto = cursor;
-            }
-
-            let unread_arr = req_array(item, "unread_own_tags")?;
-            if unread_arr.len() > MAX_LOG_MESSAGES {
-                return Err(StoreError::Invalid);
-            }
-            let mut unread_own_tags = Vec::with_capacity(unread_arr.len());
-            for entry in unread_arr {
-                let pair = match entry {
-                    Value::Array(a) if a.len() == 2 => a,
-                    _ => return Err(StoreError::Invalid),
-                };
-                let seq = val_u64(&pair[0])?;
-                let from = SeatId(val_u32(&pair[1])?);
-                if seq == 0 || seq >= next_seq || from.0 == 0 || from.0 >= next_seat_id {
-                    return Err(StoreError::Invalid);
-                }
-                unread_own_tags.push((seq, from));
             }
 
             seats.push(Seat {
@@ -352,10 +308,7 @@ impl Room {
                         SeatKind::Agent(_) => Activity::Absent,
                     },
                     pending_tag,
-                    external_tag_seq,
-                    external_askers,
                     external_upto,
-                    unread_own_tags,
                     granted_upto,
                     last_permissions,
                     mood: MoodState::default(),
@@ -367,20 +320,6 @@ impl Room {
         // Every person must have a human seat.
         if human_owners.len() != people.len() {
             return Err(StoreError::Invalid);
-        }
-
-        // Verify unread_own_tags refer to living seats owned by the same person.
-        for seat in &seats {
-            if let Some(rt) = runtime.get(&seat.id) {
-                for &(_, from) in &rt.unread_own_tags {
-                    let Some(sender) = seats.iter().find(|s| s.id == from) else {
-                        return Err(StoreError::Invalid);
-                    };
-                    if sender.owner != seat.owner {
-                        return Err(StoreError::Invalid);
-                    }
-                }
-            }
         }
 
         // 3. Messages
@@ -418,9 +357,21 @@ impl Room {
             let external = req_bool(item, "external")?;
             let asked_by = opt_str(item, "asked_by")?.map(str::to_owned);
             if let Some(ref asker) = asked_by
-                && (!external || asker.chars().count() > MAX_ASKED_BY_CHARS)
+                && (!external || !valid_askers(asker))
             {
                 return Err(StoreError::Invalid);
+            }
+            let tagged_arr = req_array(item, "tagged")?;
+            if tagged_arr.len() > MAX_AGENTS {
+                return Err(StoreError::Invalid);
+            }
+            let mut tagged = Vec::with_capacity(tagged_arr.len());
+            for entry in tagged_arr {
+                let seat = SeatId(val_u32(entry)?);
+                if seat.0 == 0 || seat.0 >= next_seat_id || tagged.contains(&seat) {
+                    return Err(StoreError::Invalid);
+                }
+                tagged.push(seat);
             }
             messages.push(Message {
                 seq,
@@ -430,6 +381,7 @@ impl Room {
                 at_ms,
                 external,
                 asked_by,
+                tagged,
             });
         }
 
@@ -541,7 +493,7 @@ impl Room {
                 return Err(StoreError::Invalid);
             }
             let asked_by = req_str(item, "asked_by")?.to_owned();
-            if asked_by.chars().count() > MAX_ASKED_BY_CHARS {
+            if !valid_askers(&asked_by) {
                 return Err(StoreError::Invalid);
             }
             let agent = SeatId(req_u32(item, "agent")?);
@@ -614,10 +566,7 @@ impl Room {
                 return Err(StoreError::Invalid);
             }
             let asked_by = opt_str(item, "asked_by")?.map(str::to_owned);
-            if asked_by
-                .as_ref()
-                .is_some_and(|a| a.chars().count() > MAX_ASKED_BY_CHARS)
-            {
+            if asked_by.as_ref().is_some_and(|a| !valid_askers(a)) {
                 return Err(StoreError::Invalid);
             }
             let result = match item.get("result") {
@@ -660,6 +609,7 @@ impl Room {
         let mut seen_handoff_ids = BTreeSet::new();
         let mut external_askers = BTreeMap::new();
         let mut open_counts: BTreeMap<SeatId, usize> = BTreeMap::new();
+        let mut released: Vec<(SeatId, u64)> = Vec::new();
 
         for item in handoffs_arr {
             let id = req_u32(item, "id")?;
@@ -701,7 +651,7 @@ impl Room {
             }
             let asker = opt_str(item, "external_asker")?.map(str::to_owned);
             if let Some(ref a) = asker
-                && a.chars().count() > MAX_ASKED_BY_CHARS
+                && !valid_askers(a)
             {
                 return Err(StoreError::Invalid);
             }
@@ -726,6 +676,7 @@ impl Room {
                 if let Some(a) = asker {
                     external_askers.insert(id, a);
                 }
+                released.extend(raw_msg_seq.map(|seq| (to, seq)));
                 (HandoffState::WaitingOwner, None)
             } else {
                 (raw_state, raw_msg_seq)
@@ -744,7 +695,7 @@ impl Room {
             });
         }
 
-        Ok(Room {
+        let mut room = Room {
             host,
             gates: GateState {
                 next_id: next_record_id - 1,
@@ -776,7 +727,14 @@ impl Room {
             required_approvers,
             approvals,
             project,
-        })
+        };
+        // Jobs that were released but not seen wait for the owner again, and their old message no
+        // longer wakes anybody. Jobs that do not belong to the plan are not kept open.
+        for (to, seq) in released {
+            room.withdraw_tag(to, seq);
+        }
+        room.recheck_handoffs();
+        Ok(room)
     }
 
     /// Returns the permissions saved for agent `seat` in the previous session, if any.
@@ -791,12 +749,7 @@ impl Room {
         self.runtime.get(&seat).and_then(|rt| rt.last_permissions)
     }
 
-    fn build_json_value(
-        &self,
-        messages: &[Message],
-        records: &[ExternalRecord],
-        min_kept_seq: Option<u64>,
-    ) -> Value {
+    fn build_json_value(&self, messages: &[Message], records: &[ExternalRecord]) -> Value {
         let people_val = Value::Array(
             self.people
                 .keys()
@@ -825,21 +778,6 @@ impl Room {
                         Value::Null
                     };
 
-                    let unread_own_tags = rt
-                        .map(|r| {
-                            r.unread_own_tags
-                                .iter()
-                                .filter(|(seq, _)| min_kept_seq.is_none_or(|min| *seq >= min))
-                                .map(|&(seq, from)| {
-                                    Value::Array(vec![
-                                        Value::uint(seq),
-                                        Value::uint(u64::from(from.0)),
-                                    ])
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-
                     Value::object(vec![
                         ("id", Value::uint(u64::from(s.id.0))),
                         ("owner", Value::uint(u64::from(s.owner.0))),
@@ -854,32 +792,13 @@ impl Room {
                                 .map_or(Value::Null, Value::uint),
                         ),
                         (
-                            "external_tag_seq",
-                            Value::uint(rt.map_or(0, |r| r.external_tag_seq)),
-                        ),
-                        (
                             "external_upto",
                             Value::uint(rt.map_or(0, |r| r.external_upto)),
-                        ),
-                        (
-                            "external_askers",
-                            Value::Array(
-                                rt.map_or(&[][..], |r| r.external_askers.as_slice())
-                                    .iter()
-                                    .map(|(seq, name)| {
-                                        Value::object(vec![
-                                            ("seq", Value::uint(*seq)),
-                                            ("name", Value::str(name.as_str())),
-                                        ])
-                                    })
-                                    .collect(),
-                            ),
                         ),
                         (
                             "granted_upto",
                             Value::uint(rt.map_or(0, |r| r.granted_upto)),
                         ),
-                        ("unread_own_tags", Value::Array(unread_own_tags)),
                     ])
                 })
                 .collect(),
@@ -1011,7 +930,8 @@ impl Room {
             ("last_human_seq", Value::uint(self.last_human_seq)),
             (
                 "quiet_since_ms",
-                self.quiet_since_ms.map_or(Value::Null, Value::uint),
+                self.quiet_since_ms
+                    .map_or(Value::Null, |ms| Value::uint(safe_ms(ms))),
             ),
             ("agent_chain", Value::uint(u64::from(self.agent_chain))),
             ("people", people_val),
@@ -1064,11 +984,20 @@ fn encode_message(m: &Message) -> Value {
         ("from", Value::uint(u64::from(m.from.0))),
         ("from_name", Value::str(m.from_name.as_str())),
         ("text", Value::str(m.text.as_str())),
-        ("at_ms", Value::uint(m.at_ms)),
+        ("at_ms", Value::uint(safe_ms(m.at_ms))),
         ("external", Value::Bool(m.external)),
         (
             "asked_by",
             m.asked_by.as_deref().map_or(Value::Null, Value::str),
+        ),
+        (
+            "tagged",
+            Value::Array(
+                m.tagged
+                    .iter()
+                    .map(|s| Value::uint(u64::from(s.0)))
+                    .collect(),
+            ),
         ),
     ])
 }
@@ -1079,7 +1008,7 @@ fn encode_record(r: &ExternalRecord) -> Value {
         ("asked_by", Value::str(r.asked_by.as_str())),
         ("agent", Value::uint(u64::from(r.agent.0))),
         ("owner", Value::uint(u64::from(r.owner.0))),
-        ("at_ms", Value::uint(r.at_ms)),
+        ("at_ms", Value::uint(safe_ms(r.at_ms))),
         ("summary", Value::str(r.summary.as_str())),
         (
             "files",
@@ -1091,6 +1020,11 @@ fn encode_record(r: &ExternalRecord) -> Value {
         ),
         ("undone", Value::Bool(r.undone)),
     ])
+}
+
+/// JSON numbers hold whole milliseconds only up to 2^53 - 1.
+fn safe_ms(ms: u64) -> u64 {
+    ms.min((1 << 53) - 1)
 }
 
 /// Exact serialized byte length of a JSON-encoded string matching `ade_remote::json::to_string`.
@@ -1117,7 +1051,7 @@ fn uint_len(mut n: u64) -> usize {
 
 /// Exact serialized byte length of [`encode_message`] without allocating intermediate strings.
 fn json_message_len(m: &Message) -> usize {
-    // {"seq":..,"from":..,"from_name":..,"text":..,"at_ms":..,"external":..,"asked_by":..}
+    // {"seq":..,"from":..,"from_name":..,"text":..,"at_ms":..,"external":..,"asked_by":..,"tagged":[..]}
     7 + uint_len(m.seq)
         + 8
         + uint_len(u64::from(m.from.0))
@@ -1126,11 +1060,17 @@ fn json_message_len(m: &Message) -> usize {
         + 8
         + json_str_len(&m.text)
         + 9
-        + uint_len(m.at_ms)
+        + uint_len(safe_ms(m.at_ms))
         + 12
         + if m.external { 4 } else { 5 }
         + 12
         + m.asked_by.as_deref().map_or(4, json_str_len)
+        + 12
+        + m.tagged.len().saturating_sub(1)
+        + m.tagged
+            .iter()
+            .map(|s| uint_len(u64::from(s.0)))
+            .sum::<usize>()
         + 1
 }
 
@@ -1379,6 +1319,7 @@ mod tests {
                 at_ms: 123_456,
                 external: false,
                 asked_by: None,
+                tagged: vec![],
             },
             Message {
                 seq: 999_999,
@@ -1388,6 +1329,7 @@ mod tests {
                 at_ms: 0,
                 external: true,
                 asked_by: Some("Ortak".into()),
+                tagged: vec![SeatId(3), SeatId(12)],
             },
         ];
         for msg in &samples {
@@ -1561,21 +1503,16 @@ mod tests {
         reopened.set_activity(zilli, Activity::Idle).unwrap();
 
         let wakes = reopened.poll_wakes(200);
-        assert_eq!(wakes.len(), 2);
-        let b_wake = wakes.iter().find(|w| w.seat == bidik).unwrap();
-        assert!(b_wake.external);
-        let z_wake = wakes.iter().find(|w| w.seat == zilli).unwrap();
-        assert!(z_wake.external);
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].seat, bidik);
+        assert!(wakes[0].external);
 
-        // Neither Bıdık's old one-time grant nor Zilli's old handoff card permission applies!
+        // Bıdık's old one-time grant is gone; Zilli's unseen job waits for its owner again.
         assert!(matches!(
             reopened.gate(bidik, Action::EditInProject),
             Ok(Gate::AskOwner { .. })
         ));
-        assert!(matches!(
-            reopened.gate(zilli, Action::EditInProject),
-            Ok(Gate::AskOwner { .. })
-        ));
+        assert_eq!(reopened.handoffs()[0].state, HandoffState::WaitingOwner);
 
         // Reading returns the unread message!
         let page = reopened.read(bidik).unwrap();
@@ -1690,6 +1627,78 @@ mod tests {
                 Ok(Gate::AskOwner { .. })
             ));
             assert_eq!(back.requests()[0].asked_by, "Ortak");
+        }
+    }
+
+    #[test]
+    fn an_unseen_job_waits_for_its_owner_again_after_reopening() {
+        for woken in [false, true] {
+            let (mut room, sen, ortak, .., bidik, zilli) = make_rich_room();
+            let id = room
+                .give_work(bidik, zilli, 1, "test", "src/login/a.rs", 10)
+                .unwrap();
+            room.answer_handoff(ortak, id, true, 20).unwrap();
+            if woken {
+                assert_eq!(room.poll_wakes(20).len(), 1);
+            }
+            let saved = room.to_json();
+            let open = || {
+                let mut back = Room::from_json(&saved).unwrap();
+                back.confirm_permissions(sen).unwrap();
+                back.confirm_permissions(ortak).unwrap();
+                back.set_activity(zilli, Activity::Idle).unwrap();
+                assert_eq!(back.handoffs()[0].state, HandoffState::WaitingOwner);
+                assert!(back.poll_wakes(30).is_empty());
+                back
+            };
+            let mut back = open();
+            back.answer_handoff(ortak, id, false, 31).unwrap();
+            assert!(back.poll_wakes(31).is_empty());
+
+            let mut back = open();
+            back.answer_handoff(ortak, id, true, 31).unwrap();
+            assert_eq!(back.poll_wakes(31).len(), 1);
+            assert_eq!(back.gate(zilli, Action::EditInProject), Ok(Gate::Allow));
+        }
+    }
+
+    #[test]
+    fn jobs_outside_the_plan_are_not_kept_open() {
+        let (mut room, .., bidik, zilli) = make_rich_room();
+        room.give_work(bidik, zilli, 1, "test", "src/login/a.rs", 10)
+            .unwrap();
+        let saved = room.to_json();
+        for (from, to) in [
+            ("\"area\":\"src/login/a.rs\"", "\"area\":\"src/secret\""),
+            ("\"state\":\"working\"", "\"state\":\"done\""),
+        ] {
+            assert!(saved.contains(from));
+            let back = Room::from_json(&saved.replacen(from, to, 1)).unwrap();
+            assert_eq!(back.handoffs()[0].state, HandoffState::Cancelled);
+        }
+    }
+
+    #[test]
+    fn askers_and_tags_from_a_file_are_checked() {
+        let (mut room, _, _, _, ortak_seat, bidik, _) = make_rich_room();
+        room.post(ortak_seat, "@Bıdık a", 10).unwrap();
+        room.poll_wakes(10);
+        room.read(bidik).unwrap();
+        room.post(bidik, "tamam", u64::MAX).unwrap();
+        let saved = room.to_json();
+        assert!(Room::from_json(&saved).is_ok());
+        let asked = "\"asked_by\":\"Ortak\"";
+        let many = ["Ali"; 9].join(", ");
+        for bad in ["", "a b", "Ali,Can", &"a".repeat(21), &many] {
+            let text = saved.replacen(asked, &format!("\"asked_by\":\"{bad}\""), 1);
+            assert_ne!(text, saved);
+            assert_eq!(Room::from_json(&text).unwrap_err(), StoreError::Invalid);
+        }
+        let tagged = format!("\"tagged\":[{}]", bidik.0);
+        for bad in ["[0]", "[999]", "[3,3]", "null"] {
+            let text = saved.replacen(&tagged, &format!("\"tagged\":{bad}"), 1);
+            assert_ne!(text, saved);
+            assert_eq!(Room::from_json(&text).unwrap_err(), StoreError::Invalid);
         }
     }
 
@@ -1895,10 +1904,16 @@ mod tests {
                 .unwrap();
         }
         let mut big_json = big.to_json();
-        let extra_seat = ",{\"id\":99,\"owner\":1,\"name\":\"Dokuzuncu\",\"kind\":\"claude\",\"mode\":\"tagged\",\"cursor\":0,\"last_permissions\":{\"external_requests\":false,\"commands\":false},\"pending_tag\":null,\"external_tag_seq\":0,\"granted_upto\":0,\"unread_own_tags\":[]}";
+        let start = big_json.find("{\"id\":10,").unwrap();
+        let end = big_json.find("],\"messages\"").unwrap();
+        let extra_seat = big_json[start..end]
+            .replacen("\"id\":10,", ",\"id\":99,", 1)
+            .replacen(",\"id\"", "\"id\"", 1)
+            .replacen("Ek5", "Dokuzuncu", 1);
+        let extra_seat = format!(",{extra_seat}");
         big_json = big_json.replacen("\"next_seat_id\":11", "\"next_seat_id\":100", 1);
         let seats_end = big_json.find("],\"messages\"").unwrap();
-        big_json.insert_str(seats_end, extra_seat);
+        big_json.insert_str(seats_end, &extra_seat);
         assert_eq!(Room::from_json(&big_json).unwrap_err(), StoreError::Invalid);
 
         // Duplicate seat id -> Invalid.

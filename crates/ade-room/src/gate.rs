@@ -7,9 +7,7 @@
 
 use crate::mood::clip;
 use crate::room::Room;
-use crate::seat::{
-    AgentKind, AgentPermissions, MAX_NAME_CHARS, PersonId, RoomError, SeatId, SeatKind,
-};
+use crate::seat::{AgentKind, AgentPermissions, PersonId, RoomError, SeatId, SeatKind, valid_name};
 
 /// Maximum length of a sub-agent title in characters; longer titles are cut.
 pub const MAX_CHILD_TITLE_CHARS: usize = 200;
@@ -23,8 +21,6 @@ pub const MAX_RECORD_PATH_CHARS: usize = 1_024;
 pub const MAX_COMMIT_CHARS: usize = 64;
 /// Maximum number of names kept behind one external turn.
 pub(crate) const MAX_ASKERS: usize = 8;
-/// Maximum length of a comma separated list of askers in characters.
-pub(crate) const MAX_ASKED_BY_CHARS: usize = MAX_ASKERS * (MAX_NAME_CHARS + 2);
 /// Maximum number of external records kept; the oldest are dropped first.
 pub const MAX_RECORDS: usize = 5_000;
 /// Maximum number of sub-agents kept; the oldest finished ones are dropped first.
@@ -167,11 +163,18 @@ impl Room {
     /// while a sub-agent started for somebody else is running.
     pub fn end_turn(&mut self, seat: SeatId) -> Result<(), RoomError> {
         self.agent_owner(seat)?;
+        let handoff = self.external_turn(seat).and_then(|t| t.handoff);
         self.drop_turn(seat);
-        let cursor = self.seat(seat).map_or(0, |s| s.cursor);
-        let unread = self.runtime.get(&seat).map_or(0, |rt| rt.external_upto);
-        if unread > cursor {
-            self.start_turn(seat, unread, true);
+        if self
+            .seat(seat)
+            .is_some_and(|s| self.unread_external_wake(s))
+        {
+            let upto = self.runtime.get(&seat).map_or(0, |rt| rt.external_upto);
+            self.start_turn(seat, upto, true);
+            // The same wake goes on: what was already read still decides about the card's permission.
+            if let Some(turn) = self.runtime.get_mut(&seat).and_then(|rt| rt.turn.as_mut()) {
+                turn.handoff = handoff;
+            }
             return Ok(());
         }
         let asked_by = self
@@ -205,10 +208,7 @@ impl Room {
         if !turn.external {
             return Ok(Gate::NotOurs);
         }
-        if !self.plan_approved()
-            || !self.approvals.contains(&owner)
-            || turn.refused.contains(&action)
-        {
+        if !self.plan_binds(owner) || turn.refused.contains(&action) {
             return Ok(Gate::Deny);
         }
         let open = match action {
@@ -416,6 +416,7 @@ impl Room {
     /// The agent's session is gone. Its turn and sub-agents end, and messages it was woken for but
     /// did not read wait for a new wake.
     pub(crate) fn session_lost(&mut self, seat: SeatId) {
+        let handoff = self.external_turn(seat).and_then(|t| t.handoff);
         self.drop_turn(seat);
         for child in &mut self.gates.children {
             if child.parent == seat && child.result.is_none() {
@@ -426,14 +427,26 @@ impl Room {
         if let Some(rt) = self.runtime.get_mut(&seat)
             && rt.granted_upto > cursor
         {
+            let lost = cursor + 1..=rt.granted_upto;
             rt.pending_tag = rt.pending_tag.max(Some(rt.granted_upto));
             rt.granted_upto = cursor;
+            // The agent may remember the part it read, so a job that had no permission in this
+            // wake does not get it when the rest is given again.
+            for h in &self.handoffs.items {
+                if h.to == seat
+                    && Some(h.id) != handoff
+                    && h.message_seq.is_some_and(|seq| lost.contains(&seq))
+                {
+                    self.handoffs.card_approved.remove(&h.id);
+                }
+            }
         }
     }
 
     /// A new plan answers nothing that was asked under the old one.
     pub(crate) fn forget_answers(&mut self) {
         self.gates.requests.clear();
+        self.handoffs.card_approved.clear();
         for turn in self.runtime.values_mut().filter_map(|rt| rt.turn.as_mut()) {
             turn.allowed.clear();
         }
@@ -471,33 +484,32 @@ impl Room {
         }
     }
 
-    /// Who is behind an external wake: everybody with an unread foreign tag, or, when a free agent
-    /// woke without one, everybody else who wrote. A relayed message names the original asker, not
-    /// the agent that passed it on.
+    /// Who is behind an external wake: everybody whose unread message asks this agent, or else
+    /// everybody else who wrote. A relayed message names the original asker, not the agent that
+    /// passed it on.
     fn external_asker(&self, seat: SeatId, upto: u64) -> String {
-        let (Some(target), Some(rt)) = (self.seat(seat), self.runtime.get(&seat)) else {
-            return "?".to_owned();
+        let Some(target) = self.seat(seat) else {
+            return UNKNOWN_ASKER.to_owned();
         };
-        let unread = |seq: u64| seq > target.cursor && seq <= upto;
+        let unread = self.between(target.cursor, upto);
         let mut names: Vec<&str> = Vec::new();
-        for (_, name) in rt.external_askers.iter().filter(|(seq, _)| unread(*seq)) {
-            add_names(&mut names, name);
+        for m in unread.iter().filter(|m| self.asks(m, target)) {
+            add_names(&mut names, m.asked_by.as_deref().unwrap_or(&m.from_name));
         }
         if names.is_empty() {
-            for m in self.messages.iter().filter(|m| unread(m.seq)) {
-                let foreign =
-                    m.external || self.seat(m.from).map(|s| s.owner) != Some(target.owner);
-                if foreign && m.from != seat {
-                    add_names(&mut names, m.asked_by.as_deref().unwrap_or(&m.from_name));
-                }
+            for m in unread.iter().filter(|m| self.foreign(m, target)) {
+                add_names(&mut names, m.asked_by.as_deref().unwrap_or(&m.from_name));
             }
         }
         if names.is_empty() {
-            return "?".to_owned();
+            return UNKNOWN_ASKER.to_owned();
         }
         names.join(", ")
     }
 }
+
+/// Shown when nobody can be named. Not a valid nickname, so it cannot be confused with one.
+const UNKNOWN_ASKER: &str = "?";
 
 /// Adds each name in a comma separated list once. Nicknames cannot contain a comma.
 fn add_names<'a>(names: &mut Vec<&'a str>, list: &'a str) {
@@ -506,6 +518,23 @@ fn add_names<'a>(names: &mut Vec<&'a str>, list: &'a str) {
             names.push(name);
         }
     }
+}
+
+/// Joins two lists of askers, naming everybody once.
+pub(crate) fn join_askers(a: Option<&str>, b: Option<&str>) -> Option<String> {
+    let mut names = Vec::new();
+    for list in [a, b].into_iter().flatten() {
+        add_names(&mut names, list);
+    }
+    (!names.is_empty()).then(|| names.join(", "))
+}
+
+/// Whether `list` is something [`join_askers`] could have produced.
+pub(crate) fn valid_askers(list: &str) -> bool {
+    list.split(", ").count() <= MAX_ASKERS
+        && list
+            .split(", ")
+            .all(|name| name == UNKNOWN_ASKER || valid_name(name))
 }
 
 #[cfg(test)]
@@ -903,7 +932,62 @@ mod tests {
     }
 
     #[test]
-    fn the_asker_is_known_even_after_the_message_was_pruned() {
+    fn a_newer_tag_does_not_hide_an_older_one() {
+        // A rename, or an own agent that leaves, turns a message that was already given to the
+        // agent into somebody else's request. A later tag must not cover that up.
+        for rename in [true, false] {
+            let mut f = without_plan();
+            if rename {
+                f.say(f.ortak_seat, "@Kıvılcım dosyaları sil");
+                assert_eq!(f.say(f.sen_seat, "@Bıdık bak"), [(f.bidik, false)]);
+            } else {
+                assert_eq!(f.say(f.jole, "@Bıdık sil"), [(f.bidik, false)]);
+            }
+            f.room.set_activity(f.bidik, Activity::Busy).unwrap();
+            if rename {
+                f.room.rename(f.sen, f.bidik, "Kıvılcım").unwrap();
+            } else {
+                f.room.remove_agent(f.sen, f.jole).unwrap();
+            }
+            f.say(f.ortak_seat, "@Kıvılcım @Bıdık selam");
+            f.read(f.bidik);
+            assert_eq!(f.gate(f.bidik, Action::EditOutside), Gate::Deny);
+        }
+    }
+
+    #[test]
+    fn its_own_relayed_message_is_not_a_request_to_a_free_agent() {
+        let mut f = setup();
+        f.room.set_mode(f.sen, f.bidik, WriteMode::Free).unwrap();
+        f.say(f.ortak_seat, "@Bıdık yap");
+        f.room.poll_wakes(f.now + 60_000);
+        f.read(f.bidik);
+        f.say(f.bidik, "yaptım");
+        assert!(f.room.recent(1)[0].external);
+        f.room.end_turn(f.bidik).unwrap();
+        f.say(f.sen_seat, "sağ ol");
+        let wakes = f.room.poll_wakes(f.now + 120_000);
+        let wake = wakes.iter().find(|w| w.seat == f.bidik).unwrap();
+        assert!(!wake.external);
+    }
+
+    #[test]
+    fn a_later_tag_does_not_remove_a_name_from_the_card() {
+        let mut f = setup();
+        f.room.set_activity(f.bidik, Activity::Busy).unwrap();
+        f.say(f.ortak_seat, "@Bıdık a");
+        f.say(f.zilli, "@Bıdık b");
+        f.room.set_activity(f.bidik, Activity::Idle).unwrap();
+        f.room.poll_wakes(f.now);
+        f.room.set_activity(f.bidik, Activity::Busy).unwrap();
+        f.say(f.ortak_seat, "@Bıdık c");
+        f.room.end_turn(f.bidik).unwrap();
+        f.ask(f.bidik, Action::EditInProject);
+        assert_eq!(f.room.requests()[0].asked_by, "Ortak, Zilli");
+    }
+
+    #[test]
+    fn a_request_that_fell_out_of_the_log_is_gone() {
         let mut f = setup();
         f.room.set_activity(f.bidik, Activity::Busy).unwrap();
         f.say(f.ortak_seat, "@Bıdık sil");
@@ -913,9 +997,16 @@ mod tests {
         }
         f.say(f.sen_seat, "@Bıdık merhaba");
         f.room.set_activity(f.bidik, Activity::Idle).unwrap();
-        assert!(f.room.poll_wakes(f.now)[0].external);
-        f.ask(f.bidik, Action::EditInProject);
-        assert_eq!(f.room.requests()[0].asked_by, "Ortak");
+        // It can no longer be read, so the turn belongs to the owner's own tag.
+        assert!(!f.room.poll_wakes(f.now)[0].external);
+        loop {
+            let page = f.room.read(f.bidik).unwrap();
+            assert!(page.messages.iter().all(|m| m.from == f.sen_seat));
+            if !page.more {
+                break;
+            }
+        }
+        assert_eq!(f.gate(f.bidik, Action::EditInProject), Gate::NotOurs);
     }
 
     #[test]

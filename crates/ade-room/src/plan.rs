@@ -222,6 +222,7 @@ impl Room {
         self.next_plan_version = self.next_plan_version.saturating_add(1);
         plan.version = version;
         self.approvals.clear();
+        self.forget_answers();
         self.recheck_handoffs();
         Ok(())
     }
@@ -254,6 +255,12 @@ impl Room {
                 .required_approvers
                 .iter()
                 .all(|p| self.approvals.contains(p))
+    }
+
+    /// Whether the plan is approved and `owner` is one of those who approved it. Somebody who joined
+    /// later has to approve it before others can have their agents work on it.
+    pub(crate) fn plan_binds(&self, owner: PersonId) -> bool {
+        self.plan_approved() && self.approvals.contains(&owner)
     }
 
     /// Sets or updates the shared project card.
@@ -329,6 +336,9 @@ impl Room {
         {
             target.state = state;
             target.note = note.to_owned();
+        }
+        if state == TaskState::Done {
+            self.recheck_handoffs();
         }
         Ok(())
     }

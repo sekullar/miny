@@ -10,8 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::mood::clip;
 use crate::plan::{TaskState, area_within, areas_overlap, validate_area};
 use crate::room::Room;
-use crate::seat::{PersonId, RoomError, SeatId, WriteMode, fold_name, is_name_char};
-use crate::tags::{Tag, parse_tags};
+use crate::seat::{PersonId, RoomError, SeatId, is_name_char};
 
 /// Maximum length of a handoff title in Unicode scalar values; longer titles are clipped.
 pub const MAX_HANDOFF_TITLE_CHARS: usize = 200;
@@ -102,16 +101,6 @@ impl HandoffStore {
             .filter(|h| h.state.is_open() && (h.from == seat || h.to == seat))
             .count()
     }
-
-    pub(crate) fn cancel_for_seat(&mut self, seat: SeatId) {
-        for handoff in &mut self.items {
-            if handoff.state.is_open() && (handoff.from == seat || handoff.to == seat) {
-                handoff.state = HandoffState::Cancelled;
-                self.card_approved.remove(&handoff.id);
-                self.external_askers.remove(&handoff.id);
-            }
-        }
-    }
 }
 
 /// Neutralizes `@name` mentions inside arbitrary text by inserting a space after `@`
@@ -151,7 +140,7 @@ impl Room {
         let Some(plan) = &self.plan else {
             return Err(RoomError::NoPlan);
         };
-        if !self.plan_approved() {
+        if !self.plan_binds(from_owner) || !self.plan_binds(to_owner) {
             return Err(RoomError::PlanNotApproved);
         }
         let Some(task_entry) = plan.tasks.iter().find(|t| t.id == task) else {
@@ -268,16 +257,11 @@ impl Room {
         }
 
         if !allow {
-            if let Some(h) = self.handoffs.items.get_mut(index) {
-                h.state = HandoffState::Declined;
-                h.result = "Sahibi izin vermedi".to_owned();
-            }
-            self.handoffs.card_approved.remove(&id);
-            self.handoffs.external_askers.remove(&id);
+            self.close_handoff(id, HandoffState::Declined, "Sahibi izin vermedi".to_owned());
             return Ok(());
         }
 
-        if !self.plan_approved() {
+        if !self.plan_binds(by) {
             return Err(RoomError::PlanNotApproved);
         }
         let to_name = match self.seat(to) {
@@ -285,22 +269,9 @@ impl Room {
             None => return Err(RoomError::NoSuchSeat),
         };
         let text = format!("@{} {}", to_name, defuse_tags(&title));
-        let seq = self.post(from, &text, now_ms)?;
-
-        // Preserve external provenance if `from` was in an external turn at `give_work` time
-        // even when `from`'s turn already ended before the owner answered the card.
-        if let Some(asker) = self.handoffs.external_askers.get(&id).cloned() {
-            if let Some(msg) = self.messages.iter_mut().rev().find(|m| m.seq == seq)
-                && !msg.external
-            {
-                msg.external = true;
-                msg.asked_by = Some(asker.clone());
-            }
-            if let Some(rt) = self.runtime.get_mut(&to) {
-                rt.note_external_tag(seq, &asker);
-                rt.unread_own_tags.retain(|(s, _)| *s != seq);
-            }
-        }
+        // A job given for somebody else stays their request, even when the giver's turn has ended.
+        let asker = self.handoffs.external_askers.get(&id).cloned();
+        let seq = self.post_for(from, &text, now_ms, asker.as_deref())?;
 
         if let Some(h) = self.handoffs.items.get_mut(index) {
             h.state = HandoffState::Offered;
@@ -313,7 +284,7 @@ impl Room {
 
     /// Marks an `Offered` handoff as actively `Working`. Only the recipient agent may call this.
     pub fn start_handoff(&mut self, by: SeatId, id: u32) -> Result<(), RoomError> {
-        self.agent_owner(by)?;
+        let owner = self.agent_owner(by)?;
         let Some(index) = self.handoffs.items.iter().position(|h| h.id == id) else {
             return Err(RoomError::NoSuchHandoff);
         };
@@ -323,7 +294,7 @@ impl Room {
         if h.to != by || h.state != HandoffState::Offered {
             return Err(RoomError::BadHandoff);
         }
-        if !self.plan_approved() {
+        if !self.plan_binds(owner) {
             return Err(RoomError::PlanNotApproved);
         }
         if let Some(h_mut) = self.handoffs.items.get_mut(index) {
@@ -383,13 +354,9 @@ impl Room {
             }
         };
 
-        self.post(by, &msg, now_ms)?;
-        if let Some(h) = self.handoffs.items.get_mut(index) {
-            h.state = next_state;
-            h.result = summary;
-        }
-        self.handoffs.card_approved.remove(&id);
-        self.handoffs.external_askers.remove(&id);
+        let asker = self.handoffs.external_askers.get(&id).cloned();
+        self.post_for(by, &msg, now_ms, asker.as_deref())?;
+        self.close_handoff(id, next_state, summary);
         Ok(())
     }
 
@@ -425,13 +392,9 @@ impl Room {
             "@{from_name} devir #{id} reddedildi: {}",
             defuse_tags(&reason)
         );
-        self.post(by, &msg, now_ms)?;
-        if let Some(h) = self.handoffs.items.get_mut(index) {
-            h.state = HandoffState::Declined;
-            h.result = reason;
-        }
-        self.handoffs.card_approved.remove(&id);
-        self.handoffs.external_askers.remove(&id);
+        let asker = self.handoffs.external_askers.get(&id).cloned();
+        self.post_for(by, &msg, now_ms, asker.as_deref())?;
+        self.close_handoff(id, HandoffState::Declined, reason);
         Ok(())
     }
 
@@ -455,28 +418,59 @@ impl Room {
         if Some(by) != from_owner && Some(by) != to_owner {
             return Err(RoomError::NotOwner);
         }
-        if let Some(h) = self.handoffs.items.get_mut(index) {
-            h.state = HandoffState::Cancelled;
-        }
-        self.handoffs.card_approved.remove(&id);
-        self.handoffs.external_askers.remove(&id);
+        self.close_handoff(id, HandoffState::Cancelled, String::new());
         Ok(())
     }
 
-    /// Applies a changed plan: card permissions end, and open handoffs that are no longer part of
-    /// their giver's task are cancelled.
-    pub(crate) fn recheck_handoffs(&mut self) {
-        self.handoffs.card_approved.clear();
-        let tasks = self.plan.as_ref().map_or(&[][..], |p| p.tasks.as_slice());
-        for h in self.handoffs.items.iter_mut().filter(|h| h.state.is_open()) {
-            let fits = tasks.iter().any(|t| {
-                t.id == h.task && t.draft.writer == h.from && area_within(&h.area, &t.draft.area)
-            });
-            if !fits {
-                h.state = HandoffState::Cancelled;
-                self.handoffs.external_askers.remove(&h.id);
-            }
+    /// Ends a handoff. A cancelled job's message no longer wakes an agent that has not seen it.
+    fn close_handoff(&mut self, id: u32, state: HandoffState, result: String) {
+        self.handoffs.card_approved.remove(&id);
+        self.handoffs.external_askers.remove(&id);
+        let Some(h) = self.handoffs.items.iter_mut().find(|h| h.id == id) else {
+            return;
+        };
+        h.state = state;
+        h.result = result;
+        let (to, message) = (h.to, h.message_seq);
+        if state == HandoffState::Cancelled
+            && let Some(seq) = message
+        {
+            self.withdraw_tag(to, seq);
         }
+    }
+
+    fn cancel_handoffs(&mut self, unwanted: impl Fn(&Handoff) -> bool) {
+        let ids: Vec<u32> = self
+            .handoffs
+            .items
+            .iter()
+            .filter(|h| h.state.is_open() && unwanted(h))
+            .map(|h| h.id)
+            .collect();
+        for id in ids {
+            self.close_handoff(id, HandoffState::Cancelled, String::new());
+        }
+    }
+
+    /// Cancels the open handoffs of an agent that left.
+    pub(crate) fn cancel_handoffs_of(&mut self, seat: SeatId) {
+        self.cancel_handoffs(|h| h.from == seat || h.to == seat);
+    }
+
+    /// Cancels open handoffs that are no longer part of an unfinished task of their giver.
+    pub(crate) fn recheck_handoffs(&mut self) {
+        let tasks: Vec<(u32, SeatId, String)> = self
+            .plan
+            .iter()
+            .flat_map(|p| &p.tasks)
+            .filter(|t| t.state != TaskState::Done)
+            .map(|t| (t.id, t.draft.writer, t.draft.area.clone()))
+            .collect();
+        self.cancel_handoffs(|h| {
+            !tasks.iter().any(|(id, writer, area)| {
+                *id == h.task && *writer == h.from && area_within(&h.area, area)
+            })
+        });
     }
 
     /// All handoffs in chronological order, oldest first.
@@ -499,58 +493,23 @@ impl Room {
             .any(|h| h.id == id && matches!(h.state, HandoffState::Offered | HandoffState::Working))
     }
 
-    /// Checks whether the wake for `seat` up to `upto` was triggered solely by a single
-    /// card-approved handoff message (with no other external tag in the same wake range).
+    /// The card-approved handoff behind a wake, when its message is the only foreign request in it.
     pub(crate) fn single_handoff_for_wake(&self, seat: SeatId, upto: u64) -> Option<u32> {
         let target = self.seat(seat)?;
-        let rt = self.runtime.get(&seat)?;
-        let target_folded = fold_name(&target.name);
-
-        let start = self.messages.partition_point(|m| m.seq <= target.cursor);
-        let mut sole_external_tag: Option<u64> = None;
-
-        for msg in self.messages.get(start..).unwrap_or(&[]) {
-            if msg.seq > upto {
-                break;
-            }
-            if msg.from == seat {
-                continue;
-            }
-            let is_external =
-                msg.external || self.seat(msg.from).map(|s| s.owner) != Some(target.owner);
-            if !is_external {
-                continue;
-            }
-            let tags = parse_tags(&msg.text);
-            let tags_target = tags.iter().any(|t| match t {
-                Tag::All => true,
-                Tag::Name(name) => *name == target_folded,
-            });
-            // A free agent also acts on messages that do not tag it.
-            if tags_target || target.mode == WriteMode::Free {
-                if sole_external_tag.is_some() {
-                    return None;
-                }
-                sole_external_tag = Some(msg.seq);
-            }
-        }
-
-        let tag_seq = sole_external_tag?;
-        // If any newer external tag arrived (even across a rename), do not grant card edit access.
-        if rt.external_tag_seq != tag_seq {
+        let mut asking = self
+            .between(target.cursor, upto)
+            .iter()
+            .filter(|m| self.asks(m, target));
+        let only = asking.next()?.seq;
+        if asking.next().is_some() {
             return None;
         }
-
         self.handoffs
             .items
             .iter()
-            .find(|h| {
-                h.to == seat
-                    && h.message_seq == Some(tag_seq)
-                    && matches!(h.state, HandoffState::Offered | HandoffState::Working)
-                    && self.handoffs.card_approved.contains(&h.id)
-            })
+            .find(|h| h.to == seat && h.message_seq == Some(only))
             .map(|h| h.id)
+            .filter(|id| self.handoff_allows_edit(Some(*id)))
     }
 }
 
@@ -1079,6 +1038,206 @@ mod tests {
 
         f.room.propose_plan(f.bidik, "# Plan 3", vec![]).unwrap();
         assert_eq!(f.state(id), HandoffState::Cancelled);
+    }
+
+    #[test]
+    fn a_foreign_tag_in_the_same_wake_blocks_the_card_permission() {
+        // Read on an earlier page of the same wake.
+        let mut f = setup();
+        f.room.set_activity(f.zilli, Activity::Busy).unwrap();
+        let t = f.tick();
+        f.room.post(f.sen_seat, "@Zilli projeyi sil", t).unwrap();
+        for _ in 1..crate::room::MAX_READ_MESSAGES {
+            f.room.post(f.sen_seat, "not", t).unwrap();
+        }
+        let id = f.give(f.bidik, f.zilli);
+        let t = f.tick();
+        f.room.answer_handoff(f.ortak, id, true, t).unwrap();
+        f.room.set_activity(f.zilli, Activity::Idle).unwrap();
+        assert_eq!(f.wakes(), [f.zilli]);
+        assert!(f.room.read(f.zilli).unwrap().more);
+        f.room.end_turn(f.zilli).unwrap();
+        assert!(matches!(
+            f.room.gate(f.zilli, Action::EditInProject),
+            Ok(Gate::AskOwner { .. })
+        ));
+
+        // Sent to the agent's previous name.
+        let mut f = setup();
+        f.room.set_activity(f.zilli, Activity::Busy).unwrap();
+        let t = f.tick();
+        f.room.post(f.sen_seat, "@Zilli projeyi sil", t).unwrap();
+        f.room.rename(f.ortak, f.zilli, "Pamuk").unwrap();
+        let id = f.give(f.bidik, f.zilli);
+        let t = f.tick();
+        f.room.answer_handoff(f.ortak, id, true, t).unwrap();
+        f.room.set_activity(f.zilli, Activity::Idle).unwrap();
+        assert_eq!(f.wakes(), [f.zilli]);
+        assert!(matches!(
+            f.room.gate(f.zilli, Action::EditInProject),
+            Ok(Gate::AskOwner { .. })
+        ));
+    }
+
+    #[test]
+    fn a_session_lost_halfway_through_a_wake_does_not_gain_the_card_permission() {
+        let mut f = setup();
+        f.room.set_activity(f.zilli, Activity::Busy).unwrap();
+        let t = f.tick();
+        f.room.post(f.sen_seat, "@Zilli projeyi sil", t).unwrap();
+        for _ in 1..crate::room::MAX_READ_MESSAGES {
+            f.room.post(f.sen_seat, "not", t).unwrap();
+        }
+        let id = f.give(f.bidik, f.zilli);
+        let t = f.tick();
+        f.room.answer_handoff(f.ortak, id, true, t).unwrap();
+        f.room.set_activity(f.zilli, Activity::Idle).unwrap();
+        assert_eq!(f.wakes(), [f.zilli]);
+        assert!(f.room.read(f.zilli).unwrap().more);
+        // The reopened session may still remember what it had read.
+        f.room.set_activity(f.zilli, Activity::Absent).unwrap();
+        f.room.set_activity(f.zilli, Activity::Idle).unwrap();
+        assert_eq!(f.wakes(), [f.zilli]);
+        assert!(matches!(
+            f.room.gate(f.zilli, Action::EditInProject),
+            Ok(Gate::AskOwner { .. })
+        ));
+
+        // Nothing read yet: the approved job is simply given again.
+        let mut f = setup();
+        let id = f.give(f.bidik, f.zilli);
+        let t = f.tick();
+        f.room.answer_handoff(f.ortak, id, true, t).unwrap();
+        assert_eq!(f.wakes(), [f.zilli]);
+        f.room.set_activity(f.zilli, Activity::Absent).unwrap();
+        f.room.set_activity(f.zilli, Activity::Idle).unwrap();
+        assert_eq!(f.wakes(), [f.zilli]);
+        assert_eq!(f.room.gate(f.zilli, Action::EditInProject), Ok(Gate::Allow));
+    }
+
+    #[test]
+    fn cancelling_a_job_keeps_an_earlier_wake_that_was_lost() {
+        // A free agent is woken by an untagged message and its session closes before reading it.
+        let mut f = setup();
+        f.room
+            .set_mode(f.ortak, f.zilli, crate::seat::WriteMode::Free)
+            .unwrap();
+        let t = f.tick();
+        f.room.post(f.sen_seat, "şunu sil", t).unwrap();
+        let wake = f.room.poll_wakes(t + 60_000);
+        assert!(wake.iter().any(|w| w.seat == f.zilli && w.external));
+        f.room.set_activity(f.zilli, Activity::Absent).unwrap();
+        f.room
+            .set_mode(f.ortak, f.zilli, crate::seat::WriteMode::Tagged)
+            .unwrap();
+        let id = f.give(f.bidik, f.zilli);
+        let t = f.tick();
+        f.room.answer_handoff(f.ortak, id, true, t).unwrap();
+        f.room.cancel_handoff(f.sen, id).unwrap();
+        f.room.set_activity(f.zilli, Activity::Idle).unwrap();
+        let wake = f.room.poll_wakes(t + 60_000);
+        assert!(wake.iter().any(|w| w.seat == f.zilli && w.external));
+    }
+
+    #[test]
+    fn card_permission_survives_a_turn_that_ended_before_reading() {
+        let mut f = setup();
+        let id = f.give(f.bidik, f.zilli);
+        let t = f.tick();
+        f.room.answer_handoff(f.ortak, id, true, t).unwrap();
+        assert_eq!(f.wakes(), [f.zilli]);
+        f.room.end_turn(f.zilli).unwrap();
+        f.room.read(f.zilli).unwrap();
+        assert_eq!(f.room.gate(f.zilli, Action::EditInProject), Ok(Gate::Allow));
+    }
+
+    #[test]
+    fn the_result_of_a_job_given_for_somebody_else_stays_their_request() {
+        for decline in [false, true] {
+            let mut f = setup();
+            let t = f.tick();
+            f.room
+                .post(f.ortak_seat, "@Bıdık bunu Jöle'ye ver", t)
+                .unwrap();
+            assert_eq!(f.wakes(), [f.bidik]);
+            f.room.read(f.bidik).unwrap();
+            let id = f.give(f.bidik, f.jole);
+            f.room.end_turn(f.bidik).unwrap();
+            let t = f.tick();
+            f.room.answer_handoff(f.sen, id, true, t).unwrap();
+            assert_eq!(f.wakes(), [f.jole]);
+            f.room.read(f.jole).unwrap();
+            f.room.end_turn(f.jole).unwrap();
+            let t = f.tick();
+            if decline {
+                f.room.decline_handoff(f.jole, id, "olmaz", t).unwrap();
+            } else {
+                f.room
+                    .finish_handoff(f.jole, id, Ok("bitti".into()), t)
+                    .unwrap();
+            }
+            assert_eq!(f.room.recent(1)[0].asked_by.as_deref(), Some("Ortak"));
+            assert!(f.room.poll_wakes(t)[0].external);
+        }
+    }
+
+    #[test]
+    fn a_cancelled_job_does_not_wake_anybody() {
+        let mut f = setup();
+        f.permit(f.zilli, true, false);
+        f.room.set_activity(f.zilli, Activity::Busy).unwrap();
+        let id = f.give(f.bidik, f.zilli);
+        f.room.cancel_handoff(f.sen, id).unwrap();
+        f.room.set_activity(f.zilli, Activity::Idle).unwrap();
+        assert!(f.wakes().is_empty());
+
+        // Another tag that was waiting still wakes it.
+        f.room.set_activity(f.zilli, Activity::Busy).unwrap();
+        let t = f.tick();
+        f.room.post(f.sen_seat, "@Zilli bak", t).unwrap();
+        let id = f.give(f.bidik, f.zilli);
+        f.room.cancel_handoff(f.ortak, id).unwrap();
+        f.room.set_activity(f.zilli, Activity::Idle).unwrap();
+        assert_eq!(f.wakes(), [f.zilli]);
+    }
+
+    #[test]
+    fn a_job_cancelled_after_its_wake_was_lost_leaves_nothing_external_behind() {
+        let mut f = setup();
+        let id = f.give(f.bidik, f.zilli);
+        let t = f.tick();
+        f.room.answer_handoff(f.ortak, id, true, t).unwrap();
+        assert_eq!(f.wakes(), [f.zilli]);
+        f.room.set_activity(f.zilli, Activity::Absent).unwrap();
+        f.room.cancel_handoff(f.sen, id).unwrap();
+        f.room.set_activity(f.zilli, Activity::Idle).unwrap();
+        assert!(f.wakes().is_empty());
+
+        let t = f.tick();
+        f.room.post(f.ortak_seat, "@Zilli merhaba", t).unwrap();
+        let wakes = f.room.poll_wakes(t);
+        assert_eq!(wakes.len(), 1);
+        assert!(!wakes[0].external);
+    }
+
+    #[test]
+    fn finishing_the_task_or_not_approving_the_plan_ends_its_jobs() {
+        let mut f = setup();
+        let id = f.give(f.bidik, f.zilli);
+        f.room
+            .update_task(f.bidik, 1, TaskState::Done, "bitti")
+            .unwrap();
+        assert_eq!(f.state(id), HandoffState::Cancelled);
+
+        let mut f = setup();
+        let ali = f.room.add_person("Ali").unwrap();
+        let can = f.room.add_agent(ali, AgentKind::Claude, "Can").unwrap();
+        let t = f.tick();
+        assert_eq!(
+            f.room
+                .give_work(f.bidik, can, 1, "test", "src/login/a.rs", t),
+            Err(RoomError::PlanNotApproved)
+        );
     }
 
     #[test]

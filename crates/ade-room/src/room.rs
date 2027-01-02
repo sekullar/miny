@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::gate::{GateState, MAX_ASKERS, Turn};
+use crate::gate::{GateState, Turn, join_askers};
 use crate::handoff::HandoffStore;
 use crate::mood::MoodState;
 use crate::plan::{FolderState, Plan, ProjectCard, TaskState};
@@ -48,6 +48,8 @@ pub struct Message {
     pub external: bool,
     /// Who started the external request, when `external` is set.
     pub asked_by: Option<String>,
+    /// Agents this message tagged, by seat, so later renames do not change who was meant.
+    pub tagged: Vec<SeatId>,
 }
 
 /// One page of messages returned by [`Room::read`].
@@ -94,30 +96,19 @@ pub(crate) struct PersonState {
 pub(crate) struct SeatRuntime {
     pub(crate) activity: Activity,
     pub(crate) pending_tag: Option<u64>,
-    pub(crate) external_tag_seq: u64,
-    /// Names behind unread foreign tags with the number of their latest one, oldest first.
-    pub(crate) external_askers: Vec<(u64, String)>,
     /// Last message of the latest external wake. Above the cursor it has not been read yet.
     pub(crate) external_upto: u64,
-    pub(crate) unread_own_tags: Vec<(u64, SeatId)>,
     pub(crate) granted_upto: u64,
     pub(crate) last_permissions: Option<AgentPermissions>,
     pub(crate) mood: MoodState,
     pub(crate) turn: Option<Turn>,
 }
 
-impl SeatRuntime {
-    pub(crate) fn note_external_tag(&mut self, seq: u64, asker: &str) {
-        self.external_tag_seq = self.external_tag_seq.max(seq);
-        if let Some(entry) = self.external_askers.iter_mut().find(|(_, n)| n == asker) {
-            entry.0 = entry.0.max(seq);
-            return;
-        }
-        if self.external_askers.len() >= MAX_ASKERS {
-            self.external_askers.remove(0);
-        }
-        self.external_askers.push((seq, asker.to_owned()));
-    }
+/// Whether `tags` contains the nickname `name`.
+fn tags_name(tags: &[Tag], name: &str) -> bool {
+    let folded = fold_name(name);
+    tags.iter()
+        .any(|t| matches!(t, Tag::Name(n) if *n == folded))
 }
 
 /// Pure state machine governing a shared Miny room.
@@ -421,10 +412,20 @@ impl Room {
 
     /// Posts a message from `from` at timestamp `now_ms`, returning its sequence number.
     pub fn post(&mut self, from: SeatId, text: &str, now_ms: u64) -> Result<u64, RoomError> {
+        self.post_for(from, text, now_ms, None)
+    }
+
+    /// Posts a message that also carries on the request of `behalf`, when given.
+    pub(crate) fn post_for(
+        &mut self,
+        from: SeatId,
+        text: &str,
+        now_ms: u64,
+        behalf: Option<&str>,
+    ) -> Result<u64, RoomError> {
         let Some(sender) = self.seats.iter().find(|s| s.id == from) else {
             return Err(RoomError::NoSuchSeat);
         };
-        let sender_owner = sender.owner;
         let sender_kind = sender.kind;
         let sender_name = sender.name.clone();
 
@@ -439,9 +440,23 @@ impl Room {
         self.next_seq = self.next_seq.saturating_add(1);
 
         // A message written while serving an external request carries that request on.
-        let asked_by = self.external_turn(from).map(|t| t.asked_by.clone());
-        let msg_external = asked_by.is_some();
-        let asker = asked_by.clone().unwrap_or_else(|| sender_name.clone());
+        let turn = self.external_turn(from).map(|t| t.asked_by.as_str());
+        let asked_by = join_askers(turn, behalf);
+
+        let tags = parse_tags(text);
+        let tag_all = tags.iter().any(|t| matches!(t, Tag::All));
+        let tagged: Vec<SeatId> = self
+            .seats
+            .iter()
+            .filter(|s| s.id != from && matches!(s.kind, SeatKind::Agent(_)))
+            .filter(|s| tag_all || tags_name(&tags, &s.name))
+            .map(|s| s.id)
+            .collect();
+        for seat in &tagged {
+            if let Some(rt) = self.runtime.get_mut(seat) {
+                rt.pending_tag = Some(seq);
+            }
+        }
 
         self.total_message_bytes = self.total_message_bytes.saturating_add(text.len());
         self.messages.push(Message {
@@ -450,8 +465,9 @@ impl Room {
             from_name: sender_name,
             text: text.to_owned(),
             at_ms: now_ms,
-            external: msg_external,
+            external: asked_by.is_some(),
             asked_by,
+            tagged,
         });
         self.prune_messages();
 
@@ -463,29 +479,6 @@ impl Room {
             }
             SeatKind::Agent(_) => {
                 self.agent_chain = self.agent_chain.saturating_add(1);
-            }
-        }
-
-        let tags = parse_tags(text);
-        if !tags.is_empty() {
-            let tag_all = tags.iter().any(|t| matches!(t, Tag::All));
-            for target in &self.seats {
-                if target.id == from || !matches!(target.kind, SeatKind::Agent(_)) {
-                    continue;
-                }
-                let matched = tag_all || {
-                    let folded = fold_name(&target.name);
-                    tags.iter()
-                        .any(|t| matches!(t, Tag::Name(name) if *name == folded))
-                };
-                if matched && let Some(rt) = self.runtime.get_mut(&target.id) {
-                    rt.pending_tag = Some(seq);
-                    if sender_owner != target.owner || msg_external {
-                        rt.note_external_tag(seq, &asker);
-                    } else {
-                        rt.unread_own_tags.push((seq, from));
-                    }
-                }
             }
         }
 
@@ -541,19 +534,13 @@ impl Room {
             granted_upto
         };
         // Reading somebody else's request outside its wake still counts as serving it.
-        let external = self.runtime.get(&seat).is_some_and(|rt| {
-            rt.external_upto > cursor
-                || (rt.external_tag_seq > cursor && rt.external_tag_seq <= granted_upto)
-        });
+        let external =
+            self.unread_external_wake(target) || page.iter().any(|m| self.asks(m, target));
         if external && self.external_turn(seat).is_none() {
             self.start_turn(seat, granted_upto, true);
         }
         if let Some(target_mut) = self.seats.get_mut(idx) {
             target_mut.cursor = new_cursor;
-        }
-        if let Some(rt_mut) = self.runtime.get_mut(&seat) {
-            rt_mut.unread_own_tags.retain(|(seq, _)| *seq > new_cursor);
-            rt_mut.external_askers.retain(|(seq, _)| *seq > new_cursor);
         }
 
         Ok(ReadPage {
@@ -616,21 +603,16 @@ impl Room {
                 continue;
             }
 
-            let (upto, external) = match seat.mode {
-                WriteMode::Tagged => {
-                    let Some(tag_seq) = rt.pending_tag else {
-                        continue;
-                    };
-                    let unread = rt.external_tag_seq.max(rt.external_upto);
-                    (tag_seq, unread > seat.cursor)
-                }
-                WriteMode::Free => {
-                    let upto = last_seq;
-                    let ext = rt.external_tag_seq > seat.cursor
-                        || self.range_has_external(seat.id, seat.owner, seat.cursor, upto);
-                    (upto, ext)
-                }
+            let upto = match (seat.mode, rt.pending_tag) {
+                (WriteMode::Free, _) => last_seq,
+                (WriteMode::Tagged, Some(tag_seq)) => tag_seq,
+                (WriteMode::Tagged, None) => continue,
             };
+            let external = self.unread_external_wake(seat)
+                || self
+                    .between(seat.cursor, upto)
+                    .iter()
+                    .any(|m| self.asks(m, seat));
 
             if upto <= delivered {
                 continue;
@@ -682,33 +664,76 @@ impl Room {
         self.seats.iter().find(|s| s.id == id).map(|s| s.owner)
     }
 
-    /// Counts unread messages from others that already carried this seat's current name.
+    /// Messages after `after`, up to and including `upto`.
+    pub(crate) fn between(&self, after: u64, upto: u64) -> &[Message] {
+        let start = self.messages.partition_point(|m| m.seq <= after);
+        let end = self.messages.partition_point(|m| m.seq <= upto);
+        self.messages.get(start..end).unwrap_or(&[])
+    }
+
+    /// Whether `m` comes from another person, their agent, or a relayed external request.
+    pub(crate) fn foreign(&self, m: &Message, seat: &Seat) -> bool {
+        m.from != seat.id && (m.external || self.seat_owner(m.from) != Some(seat.owner))
+    }
+
+    /// Whether `m` asks `seat` for something on behalf of somebody else. A free agent acts on any
+    /// message, a tagged one only on messages that tag it.
+    pub(crate) fn asks(&self, m: &Message, seat: &Seat) -> bool {
+        (seat.mode == WriteMode::Free || m.tagged.contains(&seat.id)) && self.foreign(m, seat)
+    }
+
+    /// Whether `seat` was woken by an external request it has not read to the end.
+    pub(crate) fn unread_external_wake(&self, seat: &Seat) -> bool {
+        let upto = self.runtime.get(&seat.id).map_or(0, |rt| rt.external_upto);
+        self.between(seat.cursor, upto)
+            .iter()
+            .any(|m| self.foreign(m, seat))
+    }
+
+    /// Unread messages from others that already carried this seat's new name were meant for it.
     fn note_foreign_tags(&mut self, seat: SeatId) {
         let Some(target) = self.seats.iter().find(|s| s.id == seat) else {
             return;
         };
-        let folded = fold_name(&target.name);
-        let start = self.messages.partition_point(|m| m.seq <= target.cursor);
-        let found: Vec<(u64, String)> = self
-            .messages
-            .get(start..)
-            .unwrap_or(&[])
+        let found: BTreeSet<u64> = self
+            .between(target.cursor, u64::MAX)
             .iter()
-            .filter(|m| m.external || self.seat_owner(m.from) != Some(target.owner))
-            .filter(|m| {
-                parse_tags(&m.text)
-                    .iter()
-                    .any(|t| matches!(t, Tag::Name(name) if *name == folded))
-            })
-            .map(|m| {
-                let asker = m.asked_by.as_ref().unwrap_or(&m.from_name);
-                (m.seq, asker.clone())
-            })
+            .filter(|m| self.foreign(m, target) && !m.tagged.contains(&seat))
+            .filter(|m| tags_name(&parse_tags(&m.text), &target.name))
+            .map(|m| m.seq)
             .collect();
-        if let Some(rt) = self.runtime.get_mut(&seat) {
-            for (seq, asker) in found {
-                rt.note_external_tag(seq, &asker);
+        for m in &mut self.messages {
+            if found.contains(&m.seq) {
+                m.tagged.push(seat);
             }
+        }
+    }
+
+    /// Takes back the tag of message `seq` for `seat` while it has not been given to the agent.
+    pub(crate) fn withdraw_tag(&mut self, seat: SeatId, seq: u64) {
+        let (Some(target), Some(rt)) = (self.seat(seat), self.runtime.get(&seat)) else {
+            return;
+        };
+        let delivered = target.cursor.max(rt.granted_upto);
+        if seq <= delivered {
+            return;
+        }
+        let waiting = self.between(delivered, u64::MAX);
+        let last_tag = waiting
+            .iter()
+            .rev()
+            .find(|m| m.seq != seq && m.tagged.contains(&seat))
+            .map(|m| m.seq);
+        let lost_wake = waiting
+            .iter()
+            .any(|m| m.seq != seq && m.seq <= rt.external_upto && self.foreign(m, target))
+            .then_some(rt.external_upto);
+        if let Some(m) = self.messages.iter_mut().find(|m| m.seq == seq) {
+            m.tagged.retain(|s| *s != seat);
+        }
+        if let Some(rt) = self.runtime.get_mut(&seat) {
+            rt.pending_tag = last_tag.max(lost_wake);
+            rt.external_upto = lost_wake.unwrap_or(rt.external_upto.min(delivered));
         }
     }
 
@@ -729,10 +754,6 @@ impl Room {
         if drop_count > 0 {
             self.messages.drain(..drop_count);
             self.total_message_bytes = bytes;
-            let min_seq = self.messages.first().map_or(u64::MAX, |m| m.seq);
-            for rt in self.runtime.values_mut() {
-                rt.unread_own_tags.retain(|(seq, _)| *seq >= min_seq);
-            }
         }
     }
 
@@ -740,23 +761,7 @@ impl Room {
         self.seats.retain(|s| s.id != seat);
         self.runtime.remove(&seat);
         self.gates.forget_seat(seat);
-        self.handoffs.cancel_for_seat(seat);
-
-        // Any unread tag posted by the now-absent seat becomes external.
-        for rt in self.runtime.values_mut() {
-            let mut max_removed_seq = 0u64;
-            rt.unread_own_tags.retain(|&(seq, from)| {
-                if from == seat {
-                    max_removed_seq = max_removed_seq.max(seq);
-                    false
-                } else {
-                    true
-                }
-            });
-            if max_removed_seq > 0 {
-                rt.external_tag_seq = rt.external_tag_seq.max(max_removed_seq);
-            }
-        }
+        self.cancel_handoffs_of(seat);
 
         if let Some(plan) = self.plan.as_mut() {
             for task in &mut plan.tasks {
@@ -766,23 +771,6 @@ impl Room {
                 }
             }
         }
-    }
-
-    fn range_has_external(
-        &self,
-        target: SeatId,
-        target_owner: PersonId,
-        after_seq: u64,
-        upto_seq: u64,
-    ) -> bool {
-        let start = self.messages.partition_point(|m| m.seq <= after_seq);
-        self.messages
-            .get(start..)
-            .unwrap_or(&[])
-            .iter()
-            .take_while(|m| m.seq <= upto_seq)
-            .filter(|m| m.from != target)
-            .any(|m| m.external || self.seat_owner(m.from) != Some(target_owner))
     }
 }
 
