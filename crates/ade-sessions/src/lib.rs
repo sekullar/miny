@@ -782,6 +782,11 @@ impl SessionManager {
         settings + mcp
     }
 
+    /// The id the next started session gets.
+    pub fn next_session_id(&self) -> SessionId {
+        SessionId(self.next_id + 1)
+    }
+
     pub fn sessions(&self) -> &[ManagedSession] {
         &self.sessions
     }
@@ -1112,7 +1117,7 @@ impl SessionManager {
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        let next_session_id = SessionId(self.next_id + 1);
+        let next_session_id = self.next_session_id();
         let (final_args, temp_settings_file, temp_mcp_file, launch_notice) =
             if agent == AgentKind::Claude {
                 let prepared = prepare_claude_full_args_resume(

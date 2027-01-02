@@ -17,9 +17,6 @@ pub use dialogs::{
     RoomMenu, StartDialog,
 };
 
-/// Most rows a view receives; older ones are fetched with [`crate::HitTarget::RoomOlder`].
-pub const MAX_ROWS: usize = 500;
-
 /// Whose picture is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Avatar {
@@ -144,7 +141,8 @@ pub struct RoomData {
     /// `Bu bilgisayarda · 3 ajan`
     pub place: String,
     pub seats: Vec<SeatView>,
-    /// Oldest first, at most [`MAX_ROWS`]. The same pointer means the same rows.
+    /// Oldest first; [`crate::HitTarget::RoomOlder`] asks for more. Their number is not limited, so only
+    /// the visible ones may be drawn. The same pointer means the same rows.
     pub rows: Arc<Vec<RoomRow>>,
     /// There are older messages than the first row.
     pub older: bool,

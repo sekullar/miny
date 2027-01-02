@@ -1232,10 +1232,12 @@ mod tests {
         w.add(UiAgent::Claude, "Bıdık");
         let seat = w.seat("Bıdık");
         let first = w.host().session(seat).unwrap();
+        let next = w.model.manager.next_session_id();
         w.hit(HitTarget::RoomSeatMenu(seat.0));
         w.hit(HitTarget::RoomMenuItem(1));
         let second = w.host().session(seat).unwrap();
         assert!(first != second && w.model.manager.session(first).is_none());
+        assert_eq!(second, next, "its key is made before it starts");
 
         // Closing its tab ends the session; the seat waits for a restart.
         w.hit(HitTarget::TabClose(0));
