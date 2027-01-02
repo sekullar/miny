@@ -20,8 +20,8 @@ pub use plan::{FolderState, Plan, ProjectCard, Task, TaskDraft, TaskState};
 pub use room::{Activity, MAX_AGENT_CHAIN, Message, ReadPage, Room, Wake};
 pub use seat::{
     AgentKind, AgentPermissions, PersonId, RoomError, Seat, SeatId, SeatKind, WriteMode, fold_name,
-    valid_name,
+    is_name_char, valid_name,
 };
 pub use store::{MAX_ROOM_BYTES, StoreError};
-pub use tags::{Tag, parse_tags};
+pub use tags::{Tag, parse_tags, tag_spans};
 pub use tools::{RoomTool, ToolTask, tool_list};

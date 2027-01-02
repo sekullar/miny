@@ -153,7 +153,7 @@ impl fmt::Display for RoomError {
 impl std::error::Error for RoomError {}
 
 /// Returns whether `c` is allowed inside a seat nickname (`alphanumeric`, `'-'`, or `'_'`).
-pub(crate) fn is_name_char(c: char) -> bool {
+pub fn is_name_char(c: char) -> bool {
     c.is_alphanumeric() || c == '-' || c == '_'
 }
 

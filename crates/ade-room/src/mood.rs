@@ -219,6 +219,16 @@ impl Room {
             Work::None => Display::Idle,
         })
     }
+
+    /// When the next shown [`Mood`] ends, so the host can draw the seats again.
+    pub fn next_mood_end(&self, now_ms: u64) -> Option<u64> {
+        let moods = self.runtime.values().filter_map(|rt| rt.mood.active_mood);
+        moods
+            .filter(|(_, started)| *started <= now_ms)
+            .map(|(_, started)| started.saturating_add(MOOD_DURATION_MS))
+            .filter(|end| *end > now_ms)
+            .min()
+    }
 }
 
 #[cfg(test)]

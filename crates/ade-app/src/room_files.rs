@@ -27,6 +27,8 @@ const RETRY_AFTER: Duration = Duration::from_secs(10);
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Meta {
     pub name: String,
+    /// What the user is called in this room; offered for the next one.
+    pub my_name: String,
     pub saved_ms: u64,
     pub seats: Vec<SeatMeta>,
 }
@@ -44,6 +46,8 @@ pub struct SeatMeta {
 pub struct SavedRoom {
     pub id: String,
     pub name: String,
+    pub my_name: String,
+    pub agents: usize,
     pub saved_ms: u64,
 }
 
@@ -72,7 +76,13 @@ pub fn list(dir: &Path) -> Vec<SavedRoom> {
             let id = name.to_str()?.strip_suffix(".json").filter(|id| valid_id(id))?;
             let meta = read_meta(dir, id);
             let name = if meta.name.is_empty() { "Adsız oda".to_owned() } else { meta.name };
-            Some(SavedRoom { id: id.to_owned(), name, saved_ms: meta.saved_ms })
+            Some(SavedRoom {
+                id: id.to_owned(),
+                name,
+                my_name: meta.my_name,
+                agents: meta.seats.len(),
+                saved_ms: meta.saved_ms,
+            })
         })
         .collect();
     rooms.sort_by(|a, b| b.saved_ms.cmp(&a.saved_ms).then_with(|| a.id.cmp(&b.id)));
@@ -219,6 +229,7 @@ fn encode_meta(meta: &Meta) -> String {
     json::to_string(&Value::object(vec![
         ("v", Value::uint(1)),
         ("name", Value::str(&meta.name)),
+        ("me", Value::str(&meta.my_name)),
         ("saved", Value::uint(meta.saved_ms)),
         ("seats", Value::Array(seats.collect())),
     ]))
@@ -234,6 +245,7 @@ fn decode_meta(text: &str) -> Option<Meta> {
     };
     Some(Meta {
         name: root.get("name")?.as_str()?.to_owned(),
+        my_name: root.get("me").and_then(Value::as_str).unwrap_or_default().to_owned(),
         saved_ms: root.get("saved").and_then(Value::as_u64).unwrap_or(0),
         seats: seats
             .iter()
@@ -258,7 +270,7 @@ mod tests {
             SeatMeta { seat: SeatId(2), folder: r"C:\İş Dosyaları\oda".into(), resume: Some("a-1".into()) },
             SeatMeta { seat: SeatId(3), folder: "b".into(), resume: None },
         ];
-        Meta { name: name.into(), saved_ms, seats }
+        Meta { name: name.into(), my_name: "Efe".into(), saved_ms, seats }
     }
 
     #[test]

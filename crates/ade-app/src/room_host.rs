@@ -52,6 +52,8 @@ struct Link {
     told: Option<Told>,
     /// Running sub-agents and their numbers in the room.
     helpers: Vec<(AgentKind, String, u32)>,
+    /// Messages read since it last wrote.
+    just_read: usize,
 }
 
 /// The wake an agent was last told about.
@@ -73,6 +75,11 @@ pub struct RoomHost {
     links: BTreeMap<SeatId, Link>,
     dirty_since: Option<u64>,
     now_ms: u64,
+    revision: u64,
+    /// How many messages were read for an answer, by the number of the answer.
+    read_for: BTreeMap<u64, usize>,
+    /// The last message when a sub-agent started, by its number.
+    child_after: BTreeMap<u32, u64>,
 }
 
 impl RoomHost {
@@ -94,6 +101,9 @@ impl RoomHost {
             links: BTreeMap::new(),
             dirty_since: Some(now_ms),
             now_ms,
+            revision: 0,
+            read_for: BTreeMap::new(),
+            child_after: BTreeMap::new(),
         })
     }
 
@@ -113,7 +123,18 @@ impl RoomHost {
                 (seat.id, link)
             })
             .collect();
-        let mut host = RoomHost { files, name: meta.name, room, me, links, dirty_since: None, now_ms };
+        let mut host = RoomHost {
+            files,
+            name: meta.name,
+            room,
+            me,
+            links,
+            dirty_since: None,
+            now_ms,
+            revision: 0,
+            read_for: BTreeMap::new(),
+            child_after: BTreeMap::new(),
+        };
         host.check_folders();
         Ok(host)
     }
@@ -132,6 +153,27 @@ impl RoomHost {
 
     pub fn me(&self) -> PersonId {
         self.me
+    }
+
+    pub fn my_name(&self) -> &str {
+        let seat = self.room.human_seat(self.me).and_then(|id| self.room.seat(id));
+        seat.map_or("", |s| s.name.as_str())
+    }
+
+    /// Grows with every change that can be seen in the conversation or the plan.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// How many messages the sender of message `seq` had read for it. Known while the room stays
+    /// open.
+    pub fn read_for(&self, seq: u64) -> usize {
+        self.read_for.get(&seq).copied().unwrap_or(0)
+    }
+
+    /// The message after which sub-agent `child` started. Known while the room stays open.
+    pub fn child_after(&self, child: u32) -> Option<u64> {
+        self.child_after.get(&child).copied()
     }
 
     /// Whether the room could not be saved. It is tried again.
@@ -280,7 +322,8 @@ impl RoomHost {
             let started = l.told.as_ref().filter(|t| !t.started).map(|t| t.since_ms + START_GRACE_MS);
             (l.activity != Activity::Idle).then(|| settled.max(started.unwrap_or(0)))
         });
-        links.chain(save).chain(quiet).min()
+        let mood = self.room.next_mood_end(self.now_ms);
+        links.chain(save).chain(quiet).chain(mood).min()
     }
 
     /// Takes over what a seat's session is doing.
@@ -371,8 +414,10 @@ impl RoomHost {
             changed = true;
             false
         });
+        let last = room.recent(1).first().map_or(0, |m| m.seq);
         for (kind, title) in left {
             if let Ok(id) = room.child_started(seat, *kind, title) {
+                self.child_after.insert(id, last);
                 link.helpers.push((*kind, title.clone(), id));
                 changed = true;
             }
@@ -399,12 +444,17 @@ impl RoomHost {
             RoomTool::Read => {
                 let page = self.act(|room| room.read(seat))?;
                 let first = self.links.get_mut(&seat).is_some_and(|l| {
+                    l.just_read += page.messages.len();
                     !page.messages.is_empty() && !std::mem::replace(&mut l.rules_told, true)
                 });
                 Ok(room_text::page(&self.room, seat, &page, first))
             }
             RoomTool::Say { text } => {
                 let seq = self.act(|room| room.post(seat, &text, now_ms))?;
+                let read = self.links.get_mut(&seat).map_or(0, |l| std::mem::take(&mut l.just_read));
+                if read > 0 {
+                    self.read_for.insert(seq, read);
+                }
                 let mut out = format!("Gönderildi (#{seq}).");
                 if self.room.paused_for_humans() {
                     out.push_str(" Ajanlar art arda çok yazdı; bir insan yazana kadar kimse uyandırılmayacak.");
@@ -481,6 +531,7 @@ impl RoomHost {
 
     fn touch(&mut self) {
         self.dirty_since.get_or_insert(self.now_ms);
+        self.revision += 1;
     }
 
     fn save(&mut self) {
@@ -489,7 +540,12 @@ impl RoomHost {
             folder: l.folder.clone(),
             resume: l.resume.clone(),
         });
-        let meta = Meta { name: self.name.clone(), saved_ms: self.now_ms, seats: seats.collect() };
+        let meta = Meta {
+            name: self.name.clone(),
+            my_name: self.my_name().to_owned(),
+            saved_ms: self.now_ms,
+            seats: seats.collect(),
+        };
         self.files.save(&self.room, &meta);
         self.dirty_since = None;
     }
