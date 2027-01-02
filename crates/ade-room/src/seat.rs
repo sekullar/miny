@@ -78,6 +78,8 @@ pub enum RoomError {
     Full,
     /// A nickname violates length, character, or reserved-word rules.
     BadName,
+    /// A task area path is absolute, contains a drive prefix, or traverses parent directories.
+    BadArea,
     /// Another seat already uses the same folded nickname.
     NameTaken,
     /// Caller does not own the target seat, request, or record.
@@ -123,6 +125,7 @@ impl fmt::Display for RoomError {
         let msg = match self {
             Self::Full => "room capacity reached",
             Self::BadName => "invalid seat name",
+            Self::BadArea => "invalid task area path",
             Self::NameTaken => "seat name is already taken",
             Self::NotOwner => "caller does not own this seat",
             Self::NoSuchSeat => "seat or person not found",
@@ -216,6 +219,7 @@ mod tests {
         let all_errors = [
             RoomError::Full,
             RoomError::BadName,
+            RoomError::BadArea,
             RoomError::NameTaken,
             RoomError::NotOwner,
             RoomError::NoSuchSeat,

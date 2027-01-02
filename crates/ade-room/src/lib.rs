@@ -3,11 +3,13 @@
 //! Pure deterministic rules: takes events and timestamps (`now_ms`) and returns decisions,
 //! with no OS, thread, clock, or I/O dependencies.
 
+pub mod mood;
 pub mod plan;
 pub mod room;
 pub mod seat;
 pub mod tags;
 
+pub use mood::{AgentEvent, Display, Mood, Work};
 pub use plan::{FolderState, Plan, ProjectCard, Task, TaskDraft, TaskState};
 pub use room::{Activity, Message, ReadPage, Room, Wake};
 pub use seat::{

@@ -5,6 +5,17 @@ use std::collections::BTreeSet;
 use crate::room::{MAX_MESSAGE_BYTES, Room};
 use crate::seat::{PersonId, RoomError, SeatId};
 
+/// Maximum byte length of a plan body (64 KiB).
+pub const MAX_PLAN_BODY_BYTES: usize = 64 * 1024;
+/// Maximum number of tasks allowed in a single plan version.
+pub const MAX_PLAN_TASKS: usize = 100;
+/// Maximum length of a task title in Unicode scalar values.
+pub const MAX_TASK_TITLE_CHARS: usize = 200;
+/// Maximum byte length of a task area path.
+pub const MAX_AREA_BYTES: usize = 512;
+/// Maximum byte length of each text field in [`ProjectCard`].
+pub const MAX_PROJECT_FIELD_BYTES: usize = 512;
+
 /// Input specification for a task when proposing a new plan version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskDraft {
@@ -96,13 +107,23 @@ impl Room {
         if self.seat(by).is_none() {
             return Err(RoomError::NoSuchSeat);
         }
+        if body.len() > MAX_PLAN_BODY_BYTES {
+            return Err(RoomError::TooLong);
+        }
         if body.trim().is_empty() {
             return Err(RoomError::Empty);
         }
+        if tasks.len() > MAX_PLAN_TASKS {
+            return Err(RoomError::TooLong);
+        }
         for draft in &tasks {
+            if draft.title.chars().count() > MAX_TASK_TITLE_CHARS {
+                return Err(RoomError::TooLong);
+            }
             if draft.title.trim().is_empty() {
                 return Err(RoomError::Empty);
             }
+            validate_area(&draft.area)?;
             if self.seat(draft.writer).is_none() {
                 return Err(RoomError::NoSuchSeat);
             }
@@ -168,7 +189,8 @@ impl Room {
         Ok(version)
     }
 
-    /// Reassigns the writer of `task` before the current plan is approved, clearing approvals.
+    /// Reassigns the writer of `task` before the current plan is approved, bumping the plan
+    /// version and clearing approvals. Choosing the current writer is a no-op.
     pub fn set_writer(&mut self, by: PersonId, task: u32, writer: SeatId) -> Result<(), RoomError> {
         if !self.people.contains_key(&by) {
             return Err(RoomError::NoSuchSeat);
@@ -188,7 +210,13 @@ impl Room {
         let Some(target) = plan.tasks.iter_mut().find(|t| t.id == task) else {
             return Err(RoomError::NoSuchTask);
         };
+        if target.draft.writer == writer {
+            return Ok(());
+        }
         target.draft.writer = writer;
+        let version = self.next_plan_version;
+        self.next_plan_version = self.next_plan_version.saturating_add(1);
+        plan.version = version;
         self.approvals.clear();
         Ok(())
     }
@@ -227,6 +255,11 @@ impl Room {
     pub fn set_project(&mut self, by: PersonId, card: ProjectCard) -> Result<(), RoomError> {
         if !self.people.contains_key(&by) {
             return Err(RoomError::NoSuchSeat);
+        }
+        if card.repo.len() > MAX_PROJECT_FIELD_BYTES
+            || card.main_branch.len() > MAX_PROJECT_FIELD_BYTES
+        {
+            return Err(RoomError::TooLong);
         }
         self.project = Some(card);
         Ok(())
@@ -330,18 +363,42 @@ impl Room {
     }
 }
 
-/// Splits an area string into normalized path segments; returns `None` for empty/unspecified areas.
-pub(crate) fn area_segments(area: &str) -> Option<Vec<&str>> {
+/// Validates a relative task area path against length and unsafe path rules.
+pub(crate) fn validate_area(area: &str) -> Result<(), RoomError> {
+    if area.len() > MAX_AREA_BYTES {
+        return Err(RoomError::TooLong);
+    }
+    let trimmed = area.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err(RoomError::BadArea);
+    }
+    for seg in trimmed.split(['/', '\\']) {
+        if seg == ".." {
+            return Err(RoomError::BadArea);
+        }
+        let bytes = seg.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Err(RoomError::BadArea);
+        }
+    }
+    Ok(())
+}
+
+/// Splits an area string into normalized lowercase path segments; returns `None` when empty.
+pub(crate) fn area_segments(area: &str) -> Option<Vec<String>> {
     let trimmed = area.trim();
     if trimmed.is_empty() {
         return None;
     }
-    Some(
-        trimmed
-            .split(['/', '\\'])
-            .filter(|seg| !seg.is_empty() && *seg != ".")
-            .collect(),
-    )
+    let segs: Vec<String> = trimmed
+        .split(['/', '\\'])
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .map(str::to_lowercase)
+        .collect();
+    if segs.is_empty() { None } else { Some(segs) }
 }
 
 /// Returns `true` when two non-empty path areas overlap (one is a segment prefix of the other).
@@ -350,6 +407,19 @@ pub(crate) fn areas_overlap(a: &str, b: &str) -> bool {
         return false;
     };
     sa.iter().zip(sb.iter()).all(|(x, y)| x == y)
+}
+
+/// Returns `true` when both areas are valid and non-empty and `inner` is equal to or nested
+/// inside `outer` (case-insensitive, ordinary Unicode lowercase).
+#[allow(dead_code)] // Used by Task 7b (`handoff.rs`) and unit tests.
+pub(crate) fn area_within(inner: &str, outer: &str) -> bool {
+    if validate_area(inner).is_err() || validate_area(outer).is_err() {
+        return false;
+    }
+    let (Some(si), Some(so)) = (area_segments(inner), area_segments(outer)) else {
+        return false;
+    };
+    si.len() >= so.len() && si.iter().zip(so.iter()).all(|(x, y)| x == y)
 }
 
 #[cfg(test)]
@@ -518,13 +588,16 @@ mod tests {
             .unwrap();
         assert_eq!(f.room.approve_plan(f.sen, v), Ok(false));
 
-        // Changing writer before full approval succeeds and clears existing approvals.
+        // Changing writer before full approval succeeds, bumps version, and clears approvals.
         assert_eq!(f.room.set_writer(f.ortak, 1, f.zilli), Ok(()));
         assert_eq!(f.room.plan().unwrap().tasks[0].draft.writer, f.zilli);
+        let v2 = f.room.plan().unwrap().version;
+        assert_eq!(v2, v + 1);
 
-        // Ortak alone is no longer enough because Sen's earlier approval was cleared.
-        assert_eq!(f.room.approve_plan(f.ortak, v), Ok(false));
-        assert_eq!(f.room.approve_plan(f.sen, v), Ok(true));
+        // Old version is now stale; both humans must approve the new version.
+        assert_eq!(f.room.approve_plan(f.ortak, v), Err(RoomError::StalePlan));
+        assert_eq!(f.room.approve_plan(f.ortak, v2), Ok(false));
+        assert_eq!(f.room.approve_plan(f.sen, v2), Ok(true));
 
         // After approval, set_writer is rejected as StalePlan.
         assert_eq!(
@@ -649,5 +722,184 @@ mod tests {
             .update_task(f.bidik, 1, TaskState::Done, "finished")
             .unwrap();
         assert!(f.room.area_conflicts().is_empty());
+    }
+
+    #[test]
+    fn set_writer_bumps_version_and_same_writer_is_noop() {
+        let mut f = setup();
+        let v1 = f
+            .room
+            .propose_plan(
+                f.bidik,
+                "# Plan",
+                vec![draft("Login", f.bidik, "src/login")],
+            )
+            .unwrap();
+        assert_eq!(v1, 1);
+        assert_eq!(f.room.approve_plan(f.sen, v1), Ok(false));
+
+        // Selecting the SAME writer is a no-op: version and prior approvals are preserved.
+        assert_eq!(f.room.set_writer(f.ortak, 1, f.bidik), Ok(()));
+        assert_eq!(f.room.plan().unwrap().version, 1);
+
+        // Changing to a different writer bumps version and invalidates approvals of v1.
+        assert_eq!(f.room.set_writer(f.ortak, 1, f.zilli), Ok(()));
+        assert_eq!(f.room.plan().unwrap().version, 2);
+        assert_eq!(f.room.approve_plan(f.ortak, 1), Err(RoomError::StalePlan));
+        assert_eq!(f.room.approve_plan(f.sen, 2), Ok(false));
+
+        // Same writer again does not clear Sen's v2 approval.
+        assert_eq!(f.room.set_writer(f.ortak, 1, f.zilli), Ok(()));
+        assert_eq!(f.room.plan().unwrap().version, 2);
+        assert_eq!(f.room.approve_plan(f.ortak, 2), Ok(true));
+        assert!(f.room.plan_approved());
+    }
+
+    #[test]
+    fn plan_and_project_input_limits_return_too_long() {
+        let mut f = setup();
+
+        // Plan body: 64 KiB ok, +1 TooLong.
+        let ok_body = "x".repeat(64 * 1024);
+        assert!(f.room.propose_plan(f.sen_seat, &ok_body, vec![]).is_ok());
+        let big_body = "x".repeat(64 * 1024 + 1);
+        assert_eq!(
+            f.room.propose_plan(f.sen_seat, &big_body, vec![]),
+            Err(RoomError::TooLong)
+        );
+
+        // Task count: 100 ok, 101 TooLong.
+        let tasks_100: Vec<_> = (0..100)
+            .map(|i| draft(&format!("T{i}"), f.bidik, "src/a"))
+            .collect();
+        assert!(f.room.propose_plan(f.sen_seat, "ok", tasks_100).is_ok());
+        let tasks_101: Vec<_> = (0..101)
+            .map(|i| draft(&format!("T{i}"), f.bidik, "src/a"))
+            .collect();
+        assert_eq!(
+            f.room.propose_plan(f.sen_seat, "too many", tasks_101),
+            Err(RoomError::TooLong)
+        );
+
+        // Task title: 200 multibyte chars ok, 201 TooLong.
+        let ok_title = "ğ".repeat(200);
+        assert!(
+            f.room
+                .propose_plan(f.sen_seat, "ok", vec![draft(&ok_title, f.bidik, "src/a")])
+                .is_ok()
+        );
+        let big_title = "ğ".repeat(201);
+        assert_eq!(
+            f.room
+                .propose_plan(f.sen_seat, "bad", vec![draft(&big_title, f.bidik, "src/a")]),
+            Err(RoomError::TooLong)
+        );
+
+        // Area: 512 bytes ok, 513 TooLong.
+        let ok_area = "a".repeat(512);
+        assert!(
+            f.room
+                .propose_plan(f.sen_seat, "ok", vec![draft("T", f.bidik, &ok_area)])
+                .is_ok()
+        );
+        let big_area = "a".repeat(513);
+        assert_eq!(
+            f.room
+                .propose_plan(f.sen_seat, "bad", vec![draft("T", f.bidik, &big_area)]),
+            Err(RoomError::TooLong)
+        );
+
+        // Project card fields: 512 bytes ok, 513 TooLong.
+        let ok_field = "r".repeat(512);
+        let big_field = "r".repeat(513);
+        assert!(
+            f.room
+                .set_project(
+                    f.sen,
+                    ProjectCard {
+                        repo: ok_field.clone(),
+                        main_branch: ok_field.clone(),
+                        main_protected: None,
+                    }
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            f.room.set_project(
+                f.sen,
+                ProjectCard {
+                    repo: big_field.clone(),
+                    main_branch: "main".to_owned(),
+                    main_protected: None,
+                }
+            ),
+            Err(RoomError::TooLong)
+        );
+        assert_eq!(
+            f.room.set_project(
+                f.sen,
+                ProjectCard {
+                    repo: "repo".to_owned(),
+                    main_branch: big_field,
+                    main_protected: None,
+                }
+            ),
+            Err(RoomError::TooLong)
+        );
+    }
+
+    #[test]
+    fn areas_are_case_insensitive_and_reject_bad_paths() {
+        let mut f = setup();
+        f.room
+            .propose_plan(
+                f.sen_seat,
+                "# Plan",
+                vec![
+                    draft("A", f.bidik, "Src/Login"),
+                    draft("B", f.zilli, "src/login/Form.rs"),
+                    draft("C", f.bidik, "src/Bıdık"),
+                    draft("D", f.zilli, "src/BIDIK"),
+                ],
+            )
+            .unwrap();
+        // Plain lowercase: Src/Login overlaps src/login/Form.rs, but Bıdık != BIDIK (not fold_name).
+        assert_eq!(f.room.area_conflicts(), vec![(1, 2)]);
+
+        for bad in [
+            "..",
+            "../secret",
+            "src/../secret",
+            "src\\..\\secret",
+            "C:foo",
+            "C:\\proj",
+            "c:/proj",
+            "/etc/passwd",
+            "\\server\\share",
+        ] {
+            assert_eq!(
+                f.room
+                    .propose_plan(f.sen_seat, "# Bad", vec![draft("X", f.bidik, bad)]),
+                Err(RoomError::BadArea),
+                "expected BadArea for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn area_within_checks_same_or_subfolder_and_rejects_empty_or_bad() {
+        assert!(area_within("src/login", "src/login"));
+        assert!(area_within("SRC\\Login\\Form.rs", "src/login"));
+        assert!(area_within("./src/login/sub/file.rs", "src/login/"));
+        assert!(!area_within("src/login", "src/login/form.rs"));
+        assert!(!area_within("src/log", "src/login"));
+        assert!(!area_within("src/login2", "src/login"));
+        assert!(!area_within("", "src/login"));
+        assert!(!area_within("src/login", ""));
+        assert!(!area_within("", ""));
+        assert!(!area_within(".", "src/login"));
+        assert!(!area_within("src/login", "."));
+        assert!(!area_within("src/login/../other", "src/login"));
+        assert!(!area_within("C:/src/login", "src/login"));
     }
 }

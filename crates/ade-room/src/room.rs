@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::plan::{FolderState, Plan, ProjectCard};
+use crate::mood::MoodState;
+use crate::plan::{FolderState, Plan, ProjectCard, TaskState};
 use crate::seat::{
     AgentKind, AgentPermissions, PersonId, RoomError, Seat, SeatId, SeatKind, WriteMode, fold_name,
     valid_name,
@@ -15,6 +16,10 @@ pub const MAX_PEOPLE: usize = 4;
 pub const MAX_AGENTS: usize = 8;
 /// Maximum byte length of a single room message (16 KiB).
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
+/// Maximum total message text bytes retained in the room log (8 MiB).
+pub const MAX_LOG_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum number of messages retained in the room log.
+pub const MAX_LOG_MESSAGES: usize = 20_000;
 /// Maximum number of messages returned by a single [`Room::read`] call.
 pub const MAX_READ_MESSAGES: usize = 200;
 /// Maximum total message text bytes returned by a single [`Room::read`] call (64 KiB).
@@ -85,17 +90,21 @@ pub(crate) struct PersonState {
 pub(crate) struct SeatRuntime {
     pub(crate) activity: Activity,
     pub(crate) pending_tag: Option<u64>,
-    pub(crate) pending_tag_external: bool,
+    pub(crate) external_tag_seq: u64,
+    pub(crate) unread_own_tags: Vec<(u64, SeatId)>,
     pub(crate) granted_upto: u64,
+    pub(crate) mood: MoodState,
 }
 
 /// Pure state machine governing a shared Miny room.
 #[derive(Clone, Debug)]
 pub struct Room {
+    pub(crate) host: PersonId,
     pub(crate) people: BTreeMap<PersonId, PersonState>,
     pub(crate) seats: Vec<Seat>,
     pub(crate) runtime: BTreeMap<SeatId, SeatRuntime>,
     pub(crate) messages: Vec<Message>,
+    pub(crate) total_message_bytes: usize,
     pub(crate) next_person_id: u32,
     pub(crate) next_seat_id: u32,
     pub(crate) next_seq: u64,
@@ -141,17 +150,17 @@ impl Room {
             host_seat,
             SeatRuntime {
                 activity: Activity::Idle,
-                pending_tag: None,
-                pending_tag_external: false,
-                granted_upto: 0,
+                ..SeatRuntime::default()
             },
         );
 
         let room = Room {
+            host,
             people,
             seats,
             runtime,
             messages: Vec::new(),
+            total_message_bytes: 0,
             next_person_id: 2,
             next_seat_id: 2,
             next_seq: 1,
@@ -199,13 +208,64 @@ impl Room {
             seat_id,
             SeatRuntime {
                 activity: Activity::Idle,
-                pending_tag: None,
-                pending_tag_external: false,
-                granted_upto: 0,
+                ..SeatRuntime::default()
             },
         );
 
         Ok(person)
+    }
+
+    /// Returns the room host's identifier.
+    pub fn host(&self) -> PersonId {
+        self.host
+    }
+
+    /// Removes an agent seat owned by `by`.
+    ///
+    /// Past messages and names remain (and count as external because the sender seat is gone).
+    /// Unfinished tasks written by this agent become [`TaskState::Blocked`].
+    pub fn remove_agent(&mut self, by: PersonId, seat: SeatId) -> Result<(), RoomError> {
+        let Some(target) = self.seats.iter().find(|s| s.id == seat) else {
+            return Err(RoomError::NoSuchSeat);
+        };
+        if target.owner != by {
+            return Err(RoomError::NotOwner);
+        }
+        if !matches!(target.kind, SeatKind::Agent(_)) {
+            return Err(RoomError::NotAnAgent);
+        }
+        self.remove_seat_internal(seat);
+        Ok(())
+    }
+
+    /// Removes `person` and all of their agent seats from the room.
+    ///
+    /// Allowed when `by` is the host removing another participant, or `by == person` leaving on
+    /// their own. The host can never be removed ([`RoomError::NotOwner`]).
+    pub fn remove_person(&mut self, by: PersonId, person: PersonId) -> Result<(), RoomError> {
+        if !self.people.contains_key(&by) || !self.people.contains_key(&person) {
+            return Err(RoomError::NoSuchSeat);
+        }
+        if person == self.host || (by != self.host && by != person) {
+            return Err(RoomError::NotOwner);
+        }
+
+        let owned_seats: Vec<SeatId> = self
+            .seats
+            .iter()
+            .filter(|s| s.owner == person)
+            .map(|s| s.id)
+            .collect();
+
+        self.people.remove(&person);
+        self.required_approvers.remove(&person);
+        self.approvals.remove(&person);
+
+        for seat_id in owned_seats {
+            self.remove_seat_internal(seat_id);
+        }
+
+        Ok(())
     }
 
     /// Returns the human seat belonging to `person`, if `person` is in the room.
@@ -348,6 +408,7 @@ impl Room {
         // Turn-scoped external propagation is added in Task 7; messages start non-external here.
         let msg_external = false;
 
+        self.total_message_bytes = self.total_message_bytes.saturating_add(text.len());
         self.messages.push(Message {
             seq,
             from,
@@ -356,6 +417,7 @@ impl Room {
             at_ms: now_ms,
             external: msg_external,
         });
+        self.prune_messages();
 
         match sender_kind {
             SeatKind::Human => {
@@ -383,7 +445,9 @@ impl Room {
                 if matched && let Some(rt) = self.runtime.get_mut(&target.id) {
                     rt.pending_tag = Some(seq);
                     if sender_owner != target.owner || msg_external {
-                        rt.pending_tag_external = true;
+                        rt.external_tag_seq = rt.external_tag_seq.max(seq);
+                    } else {
+                        rt.unread_own_tags.push((seq, from));
                     }
                 }
             }
@@ -419,11 +483,11 @@ impl Room {
         let mut total_bytes = 0usize;
         let mut more = false;
 
-        for msg in self
-            .messages
-            .iter()
-            .filter(|m| m.seq > cursor && m.seq <= granted_upto)
-        {
+        let start = self.messages.partition_point(|m| m.seq <= cursor);
+        for msg in self.messages.get(start..).unwrap_or(&[]) {
+            if msg.seq > granted_upto {
+                break;
+            }
             let next_bytes = total_bytes.saturating_add(msg.text.len());
             if !page.is_empty() && (page.len() >= MAX_READ_MESSAGES || next_bytes > MAX_READ_BYTES)
             {
@@ -434,10 +498,17 @@ impl Room {
             page.push(msg.clone());
         }
 
-        if let Some(last) = page.last()
-            && let Some(target_mut) = self.seats.get_mut(idx)
-        {
-            target_mut.cursor = last.seq;
+        let new_cursor = if let Some(last) = page.last() {
+            last.seq
+        } else {
+            // All messages in (cursor, granted_upto] were pruned from the log.
+            granted_upto
+        };
+        if let Some(target_mut) = self.seats.get_mut(idx) {
+            target_mut.cursor = new_cursor;
+        }
+        if let Some(rt_mut) = self.runtime.get_mut(&seat) {
+            rt_mut.unread_own_tags.retain(|(seq, _)| *seq > new_cursor);
         }
 
         Ok(ReadPage {
@@ -502,11 +573,11 @@ impl Room {
                     let Some(tag_seq) = rt.pending_tag else {
                         continue;
                     };
-                    (tag_seq, rt.pending_tag_external)
+                    (tag_seq, rt.external_tag_seq > seat.cursor)
                 }
                 WriteMode::Free => {
                     let upto = last_seq;
-                    let ext = rt.pending_tag_external
+                    let ext = rt.external_tag_seq > seat.cursor
                         || self.range_has_external(seat.id, seat.owner, seat.cursor, upto);
                     (upto, ext)
                 }
@@ -518,7 +589,6 @@ impl Room {
 
             if let Some(rt_mut) = self.runtime.get_mut(&seat.id) {
                 rt_mut.pending_tag = None;
-                rt_mut.pending_tag_external = false;
                 rt_mut.granted_upto = rt_mut.granted_upto.max(upto);
             }
 
@@ -557,6 +627,60 @@ impl Room {
         self.seats.iter().find(|s| s.id == id).map(|s| s.owner)
     }
 
+    fn prune_messages(&mut self) {
+        let len = self.messages.len();
+        if len <= MAX_LOG_MESSAGES && self.total_message_bytes <= MAX_LOG_BYTES {
+            return;
+        }
+        let mut drop_count = 0usize;
+        let mut bytes = self.total_message_bytes;
+        while len.saturating_sub(drop_count) > MAX_LOG_MESSAGES || bytes > MAX_LOG_BYTES {
+            let Some(msg) = self.messages.get(drop_count) else {
+                break;
+            };
+            bytes = bytes.saturating_sub(msg.text.len());
+            drop_count += 1;
+        }
+        if drop_count > 0 {
+            self.messages.drain(..drop_count);
+            self.total_message_bytes = bytes;
+            let min_seq = self.messages.first().map_or(u64::MAX, |m| m.seq);
+            for rt in self.runtime.values_mut() {
+                rt.unread_own_tags.retain(|(seq, _)| *seq >= min_seq);
+            }
+        }
+    }
+
+    fn remove_seat_internal(&mut self, seat: SeatId) {
+        self.seats.retain(|s| s.id != seat);
+        self.runtime.remove(&seat);
+
+        // Any unread tag posted by the now-absent seat becomes external.
+        for rt in self.runtime.values_mut() {
+            let mut max_removed_seq = 0u64;
+            rt.unread_own_tags.retain(|&(seq, from)| {
+                if from == seat {
+                    max_removed_seq = max_removed_seq.max(seq);
+                    false
+                } else {
+                    true
+                }
+            });
+            if max_removed_seq > 0 {
+                rt.external_tag_seq = rt.external_tag_seq.max(max_removed_seq);
+            }
+        }
+
+        if let Some(plan) = self.plan.as_mut() {
+            for task in &mut plan.tasks {
+                if task.draft.writer == seat && task.state != TaskState::Done {
+                    task.state = TaskState::Blocked;
+                    task.note = "Yazan odadan ayrıldı".to_owned();
+                }
+            }
+        }
+    }
+
     fn range_has_external(
         &self,
         target: SeatId,
@@ -564,9 +688,13 @@ impl Room {
         after_seq: u64,
         upto_seq: u64,
     ) -> bool {
+        let start = self.messages.partition_point(|m| m.seq <= after_seq);
         self.messages
+            .get(start..)
+            .unwrap_or(&[])
             .iter()
-            .filter(|m| m.seq > after_seq && m.seq <= upto_seq && m.from != target)
+            .take_while(|m| m.seq <= upto_seq)
+            .filter(|m| m.from != target)
             .any(|m| m.external || self.seat_owner(m.from) != Some(target_owner))
     }
 }
@@ -1069,5 +1197,364 @@ mod tests {
         let w = f.room.poll_wakes(18_000);
         assert_eq!(w.len(), 1);
         assert!(w[0].external);
+    }
+
+    #[test]
+    fn unread_external_tag_stays_external_when_turn_ends_without_reading() {
+        let mut f = setup();
+        // Ortak tags Bıdık -> wake is external, but Bıdık finishes turn without calling read().
+        let s1 = f
+            .room
+            .post(f.ortak_seat, "@Bıdık şunu değiştir", 100)
+            .unwrap();
+        let w1 = f.room.poll_wakes(100);
+        assert_eq!(
+            w1,
+            vec![Wake {
+                seat: f.bidik,
+                upto: s1,
+                external: true,
+            }]
+        );
+
+        // Next turn: owner tags Bıdık. Because s1 was never read, Bıdık will read s1 now -> must be external!
+        let s2 = f.room.post(f.sen_seat, "@Bıdık devam et", 200).unwrap();
+        let w2 = f.room.poll_wakes(200);
+        assert_eq!(
+            w2,
+            vec![Wake {
+                seat: f.bidik,
+                upto: s2,
+                external: true,
+            }]
+        );
+
+        // Now Bıdık actually reads everything (s1 and s2).
+        let page = f.room.read(f.bidik).unwrap();
+        assert_eq!(page.messages.len(), 2);
+        assert!(!page.more);
+
+        // Owner's next tag after full read is no longer external.
+        let s3 = f.room.post(f.sen_seat, "@Bıdık şimdi temiz", 300).unwrap();
+        let w3 = f.room.poll_wakes(300);
+        assert_eq!(
+            w3,
+            vec![Wake {
+                seat: f.bidik,
+                upto: s3,
+                external: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn unread_external_tag_stays_external_when_read_leaves_more_true() {
+        let mut f = setup();
+        for i in 1..=200 {
+            f.room.post(f.sen_seat, &format!("msg {i}"), i).unwrap();
+        }
+        // External tag lands on page 2 (seq 201).
+        let s_ext = f.room.post(f.ortak_seat, "@Bıdık 201. mesaj", 201).unwrap();
+        let w1 = f.room.poll_wakes(201);
+        assert_eq!(w1.len(), 1);
+        assert!(w1[0].external);
+
+        // Agent reads only page 1 (200 messages, more == true) and stops before seq 201.
+        let p1 = f.room.read(f.bidik).unwrap();
+        assert_eq!(p1.messages.len(), 200);
+        assert!(p1.more);
+        assert_eq!(f.room.seat(f.bidik).unwrap().cursor, 200);
+
+        // Owner tags at seq 202: seq 201 is still unread -> wake MUST still be external.
+        let s_own = f.room.post(f.sen_seat, "@Bıdık devam", 202).unwrap();
+        let w2 = f.room.poll_wakes(202);
+        assert_eq!(
+            w2,
+            vec![Wake {
+                seat: f.bidik,
+                upto: s_own,
+                external: true,
+            }]
+        );
+
+        // Agent now finishes reading page 2 (seqs 201 and 202).
+        let p2 = f.room.read(f.bidik).unwrap();
+        assert!(!p2.more);
+        assert_eq!(
+            p2.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            vec![s_ext, s_own]
+        );
+        assert_eq!(f.room.seat(f.bidik).unwrap().cursor, s_own);
+
+        // Next owner tag after full read is external == false.
+        let s_next = f.room.post(f.sen_seat, "@Bıdık bitti", 203).unwrap();
+        let w3 = f.room.poll_wakes(203);
+        assert_eq!(
+            w3,
+            vec![Wake {
+                seat: f.bidik,
+                upto: s_next,
+                external: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn log_prunes_oldest_messages_past_20000_keeping_seqs_cursors_and_wakes() {
+        let mut f = setup();
+        for i in 1..=20_004u64 {
+            f.room.post(f.sen_seat, "k", i).unwrap();
+        }
+        let s_last = f.room.post(f.sen_seat, "@Bıdık son", 20_005).unwrap();
+        assert_eq!(s_last, 20_005);
+
+        let all = f.room.recent(usize::MAX);
+        assert_eq!(all.len(), 20_000);
+        assert_eq!(all.first().unwrap().seq, 6);
+        assert_eq!(all.last().unwrap().seq, 20_005);
+
+        let wakes = f.room.poll_wakes(20_005);
+        assert_eq!(
+            wakes,
+            vec![Wake {
+                seat: f.bidik,
+                upto: 20_005,
+                external: false,
+            }]
+        );
+        let first_page = f.room.read(f.bidik).unwrap();
+        assert_eq!(first_page.messages.first().unwrap().seq, 6);
+        assert_eq!(first_page.messages.len(), 200);
+        assert!(first_page.more);
+        assert_eq!(f.room.seat(f.bidik).unwrap().cursor, 205);
+
+        // Another post increments seq monotonically and prunes seq 6.
+        let s_next = f.room.post(f.sen_seat, "@Jöle yeni", 20_006).unwrap();
+        assert_eq!(s_next, 20_006);
+        assert_eq!(f.room.recent(usize::MAX).len(), 20_000);
+        assert_eq!(f.room.recent(usize::MAX).first().unwrap().seq, 7);
+        assert_eq!(f.room.poll_wakes(20_006)[0].seat, f.jole);
+    }
+
+    #[test]
+    fn log_prunes_oldest_messages_past_8mib_keeping_seqs_and_wakes() {
+        let mut f = setup();
+        let chunk = "a".repeat(16_384);
+        for i in 1..=519u64 {
+            f.room.post(f.sen_seat, &chunk, i).unwrap();
+        }
+        let prefix = "@Bıdık ";
+        let tagged = format!("{prefix}{}", "b".repeat(16_384 - prefix.len()));
+        assert_eq!(tagged.len(), 16_384);
+        let s_last = f.room.post(f.sen_seat, &tagged, 520).unwrap();
+        assert_eq!(s_last, 520);
+
+        let all = f.room.recent(usize::MAX);
+        let total_bytes: usize = all.iter().map(|m| m.text.len()).sum();
+        assert!(total_bytes <= 8 * 1024 * 1024);
+        assert_eq!(all.len(), 512);
+        assert_eq!(all.first().unwrap().seq, 9);
+        assert_eq!(all.last().unwrap().seq, 520);
+
+        let wakes = f.room.poll_wakes(520);
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].upto, 520);
+        let page = f.room.read(f.bidik).unwrap();
+        assert_eq!(page.messages.first().unwrap().seq, 9);
+        assert!(page.more);
+    }
+
+    #[test]
+    fn host_and_remove_agent_permissions_and_effects() {
+        use crate::plan::{FolderState, ProjectCard, TaskDraft, TaskState};
+
+        let mut f = setup();
+        assert_eq!(f.room.host(), f.sen);
+
+        // Authorization and seat kind checks.
+        assert_eq!(
+            f.room.remove_agent(f.ortak, f.bidik),
+            Err(RoomError::NotOwner)
+        );
+        assert_eq!(
+            f.room.remove_agent(f.sen, f.sen_seat),
+            Err(RoomError::NotAnAgent)
+        );
+        assert_eq!(
+            f.room.remove_agent(f.sen, SeatId(999)),
+            Err(RoomError::NoSuchSeat)
+        );
+
+        // Set up an approved plan with two tasks written by Jöle: one Done, one Working.
+        let v = f
+            .room
+            .propose_plan(
+                f.sen_seat,
+                "# Plan",
+                vec![
+                    TaskDraft {
+                        title: "Done task".to_owned(),
+                        writer: f.jole,
+                        reviewer: None,
+                        area: "src/done".to_owned(),
+                    },
+                    TaskDraft {
+                        title: "Active task".to_owned(),
+                        writer: f.jole,
+                        reviewer: None,
+                        area: "src/active".to_owned(),
+                    },
+                ],
+            )
+            .unwrap();
+        f.room.approve_plan(f.sen, v).unwrap();
+        f.room.approve_plan(f.ortak, v).unwrap();
+        f.room
+            .set_project(
+                f.sen,
+                ProjectCard {
+                    repo: "https://example.com/repo".to_owned(),
+                    main_branch: "main".to_owned(),
+                    main_protected: Some(true),
+                },
+            )
+            .unwrap();
+        f.room.set_folder(f.sen, FolderState::Ready).unwrap();
+        f.room
+            .update_task(f.jole, 1, TaskState::Done, "tamam")
+            .unwrap();
+        f.room
+            .update_task(f.jole, 2, TaskState::Working, "sürüyor")
+            .unwrap();
+
+        // Jöle (same owner as Bıdık) tags Bıdık while Bıdık is Busy, then Jöle is removed.
+        f.room.set_activity(f.bidik, Activity::Busy).unwrap();
+        let s_jole = f.room.post(f.jole, "@Bıdık kontrol et", 100).unwrap();
+        assert_eq!(f.room.remove_agent(f.sen, f.jole), Ok(()));
+        assert!(f.room.seat(f.jole).is_none());
+
+        // Past message and sender name remain; missing sender seat makes it external.
+        let last_msg = f.room.recent(1)[0].clone();
+        assert_eq!(last_msg.seq, s_jole);
+        assert_eq!(last_msg.from_name, "Jöle");
+
+        f.room.set_activity(f.bidik, Activity::Idle).unwrap();
+        let wakes = f.room.poll_wakes(200);
+        assert_eq!(
+            wakes,
+            vec![Wake {
+                seat: f.bidik,
+                upto: s_jole,
+                external: true,
+            }]
+        );
+
+        // Finished task remains Done; unfinished task becomes Blocked with Turkish note.
+        let plan = f.room.plan().unwrap();
+        assert_eq!(plan.tasks[0].state, TaskState::Done);
+        assert_eq!(plan.tasks[0].note, "tamam");
+        assert_eq!(plan.tasks[1].state, TaskState::Blocked);
+        assert_eq!(plan.tasks[1].note, "Yazan odadan ayrıldı");
+
+        // Same nickname can be reused, but SeatId is never reused.
+        let new_jole = f.room.add_agent(f.sen, AgentKind::Agy, "Jöle").unwrap();
+        assert!(new_jole.0 > f.jole.0);
+    }
+
+    #[test]
+    fn remove_person_auth_cascades_approvals_tasks_and_capacity() {
+        use crate::plan::{TaskDraft, TaskState};
+
+        let mut f = setup();
+        let p3 = f.room.add_person("Ucuncu").unwrap();
+
+        // Host cannot be removed (neither by host nor by another person).
+        assert_eq!(f.room.remove_person(f.sen, f.sen), Err(RoomError::NotOwner));
+        assert_eq!(
+            f.room.remove_person(f.ortak, f.sen),
+            Err(RoomError::NotOwner)
+        );
+        // Non-host cannot remove another person.
+        assert_eq!(f.room.remove_person(f.ortak, p3), Err(RoomError::NotOwner));
+        // Unknown person or caller.
+        assert_eq!(
+            f.room.remove_person(f.sen, PersonId(99)),
+            Err(RoomError::NoSuchSeat)
+        );
+        assert_eq!(
+            f.room.remove_person(PersonId(99), p3),
+            Err(RoomError::NoSuchSeat)
+        );
+
+        // Plan requires Sen, Ortak, and Ucuncu; Sen approves.
+        let v = f
+            .room
+            .propose_plan(
+                f.sen_seat,
+                "# Plan",
+                vec![
+                    TaskDraft {
+                        title: "Host task".to_owned(),
+                        writer: f.bidik,
+                        reviewer: None,
+                        area: "src/a".to_owned(),
+                    },
+                    TaskDraft {
+                        title: "Partner task".to_owned(),
+                        writer: f.zilli,
+                        reviewer: None,
+                        area: "src/b".to_owned(),
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(f.room.approve_plan(f.sen, v), Ok(false));
+        assert!(!f.room.plan_approved());
+
+        // Ucuncu removes themselves; plan still awaits Ortak.
+        assert_eq!(f.room.remove_person(p3, p3), Ok(()));
+        assert!(f.room.human_seat(p3).is_none());
+        assert!(!f.room.plan_approved());
+
+        // Ortak posts a message, then host removes Ortak -> Zilli also removed.
+        f.room.set_mode(f.sen, f.bidik, WriteMode::Free).unwrap();
+        f.room.post(f.ortak_seat, "gidiyorum", 1_000).unwrap();
+        assert_eq!(f.room.remove_person(f.sen, f.ortak), Ok(()));
+        assert!(f.room.human_seat(f.ortak).is_none());
+        assert!(f.room.seat(f.zilli).is_none());
+
+        // Pending approval from Ortak dropped -> Sen's approval is now sufficient!
+        assert!(f.room.plan_approved());
+
+        // Zilli's unfinished task is Blocked with the required note; Bıdık's is untouched.
+        let plan = f.room.plan().unwrap();
+        assert_eq!(plan.tasks[0].state, TaskState::Waiting);
+        assert_eq!(plan.tasks[1].state, TaskState::Blocked);
+        assert_eq!(plan.tasks[1].note, "Yazan odadan ayrıldı");
+
+        // Ortak's message remains and is treated as external for Free mode agent.
+        assert_eq!(f.room.recent(1)[0].from_name, "Ortak");
+        let wakes = f.room.poll_wakes(9_000);
+        assert_eq!(wakes.len(), 1);
+        assert!(wakes[0].external);
+
+        // Same names can be taken again, but PersonId and SeatId are never reused.
+        let new_ortak = f.room.add_person("Ortak").unwrap();
+        assert!(new_ortak.0 > p3.0);
+        let new_ortak_seat = f.room.human_seat(new_ortak).unwrap();
+        assert!(new_ortak_seat.0 > f.ortak_seat.0);
+        let new_zilli = f
+            .room
+            .add_agent(new_ortak, AgentKind::Codex, "Zilli")
+            .unwrap();
+        assert!(new_zilli.0 > f.zilli.0);
+
+        // Removing frees person and agent capacity slots.
+        let p4 = f.room.add_person("Dort").unwrap();
+        let p5 = f.room.add_person("Bes").unwrap();
+        assert_eq!(f.room.add_person("Alti"), Err(RoomError::Full));
+        f.room.remove_person(f.sen, p4).unwrap();
+        assert!(f.room.add_person("Alti").is_ok());
+        f.room.remove_person(f.sen, p5).unwrap();
     }
 }
