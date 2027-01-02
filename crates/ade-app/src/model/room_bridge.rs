@@ -100,9 +100,8 @@ impl AppModel {
                 open.host.unbind(*id);
                 continue;
             }
-            let resume = self.manager.session(*id).and_then(|s| self.claude_resume_id(s));
-            if let Some(resume) = resume {
-                open.host.set_resume(*id, &resume);
+            if let Some(resume) = self.manager.resume_id(*id) {
+                open.host.set_resume(*id, resume);
             }
             open.host.set_helpers(*id, &self.room_helpers(*id));
         }
@@ -126,7 +125,12 @@ impl AppModel {
             !sent
         });
         self.room = Some(open);
-        self.sync_room() || typed
+        if typed {
+            // Typing may have built the window while the room was taken out above.
+            self.sync_ui();
+            return true;
+        }
+        self.sync_room()
     }
 
     /// When [`AppModel::tick_room`] has to run again without an event.

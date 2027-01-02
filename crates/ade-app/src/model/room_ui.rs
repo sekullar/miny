@@ -35,7 +35,8 @@ pub(super) struct RoomUi {
     pub(super) dir: Option<PathBuf>,
     /// The rooms in the open start pop-up.
     listed: Vec<SavedRoom>,
-    ask: Option<Ask>,
+    /// What was asked, with the title of the question.
+    ask: Option<(Ask, String)>,
     /// Started instead of the real agents.
     #[cfg(test)]
     pub(super) fake_agent: Option<(String, Vec<String>)>,
@@ -447,16 +448,31 @@ impl AppModel {
 
     /// Ends the session of a seat; the seat and its conversation stay.
     fn end_room_session(&mut self, id: SessionId) {
+        self.keep_conversation(id);
         if self.manager.session(id).is_some() {
-            let front = self.active_session.is_none();
             self.terminate_session(id);
-            if front {
-                self.active_session = None;
-            }
         }
         if let Some(open) = &mut self.room {
             open.host.unbind(id);
         }
+    }
+
+    /// Notes which conversation `id` is in, so that the seat goes on with it. This looks through the
+    /// running programs, so it is only for the end of a session.
+    fn keep_conversation(&mut self, id: SessionId) {
+        let resume = self.manager.session(id).and_then(|s| self.claude_resume_id(s));
+        if let (Some(open), Some(resume)) = (&mut self.room, resume) {
+            open.host.set_resume(id, &resume);
+        }
+    }
+
+    /// Saves the room and lets go of it, for the end of Miny.
+    pub(super) fn leave_room_at_exit(&mut self) {
+        let sessions: Vec<SessionId> = self.room.iter().flat_map(|o| o.host.sessions()).map(|(_, id)| id).collect();
+        for id in sessions {
+            self.keep_conversation(id);
+        }
+        self.room = None;
     }
 
     fn close_room(&mut self) {
@@ -472,7 +488,7 @@ impl AppModel {
     }
 
     fn ask_room(&mut self, ask: Ask, title: String, body: &str, ok: &str) {
-        self.room_ui.ask = Some(ask);
+        self.room_ui.ask = Some((ask, title.clone()));
         self.pending_termination = None;
         self.pending_mcp_apply = None;
         self.ui.confirm = Some(Confirm {
@@ -532,10 +548,9 @@ impl AppModel {
 
     /// Clicks that belong to the room. `None` for everything else.
     pub(super) fn reduce_room_hit(&mut self, hit: &HitTarget, pointer: (f32, f32)) -> Option<Effects> {
-        if self.ui.confirm.is_none() {
-            self.room_ui.ask = None;
-        }
-        if let Some(ask) = self.room_ui.ask {
+        // Another question may have taken the place of the room's.
+        let asked = self.room_ui.ask.as_ref().filter(|(_, title)| self.ui.confirm.as_ref().is_some_and(|c| c.title == *title));
+        if let Some((ask, _)) = asked.cloned() {
             match hit {
                 HitTarget::ConfirmOk => {
                     self.room_ui.ask = None;
@@ -1029,9 +1044,14 @@ mod tests {
 
         /// Ends Miny the way it ends when its window is closed, and starts it again.
         fn restart(&mut self) {
-            let saved = self.model.snapshot_persisted_state();
+            let mut effects = self.model.reduce(AppEvent::CloseRequested);
+            if !effects.exit_app {
+                effects = self.key(AppKey::Enter);
+            }
+            assert!(effects.exit_app);
+            let saved = self.model.exit_state_snapshot.take().unwrap();
             assert!(saved.sessions.is_empty(), "the room starts its agents itself");
-            self.model.manager.terminate_all();
+            assert!(saved.recent_sessions.is_empty(), "and goes on with their conversations");
             self.model = Window::start(&self.dir);
         }
 
@@ -1123,7 +1143,8 @@ mod tests {
         assert_eq!(titles, ["Bıdık · ortak oda", "Zilli · ortak oda"]);
 
         w.write("@b");
-        assert_eq!(w.room().composer.suggestions.len(), 1);
+        let offered: Vec<&str> = w.room().composer.suggestions.iter().map(|s| s.1.as_str()).collect();
+        assert_eq!(offered, ["Bıdık"]);
         w.key(AppKey::Enter);
         w.write("planı çıkar");
         assert_eq!(w.room().composer.text, "@Bıdık planı çıkar");
@@ -1134,7 +1155,10 @@ mod tests {
 
         w.hit(HitTarget::RoomClose);
         assert!(w.model.ui.confirm.is_some());
-        w.hit(HitTarget::ConfirmOk);
+        w.key(AppKey::Escape);
+        assert!(w.model.ui.confirm.is_none() && w.model.room.is_some());
+        w.hit(HitTarget::RoomClose);
+        w.key(AppKey::Enter);
         assert!(w.model.room.is_none() && w.model.manager.sessions().is_empty());
         assert!(w.model.recent_sessions.is_empty(), "their conversations go on in the room");
         assert!(matches!(w.model.ui.content, MainContent::Welcome { .. }));
@@ -1164,7 +1188,10 @@ mod tests {
         let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut w = Window::new();
         w.create();
-        w.add(UiAgent::Agy, "Jöle");
+        w.add(UiAgent::Claude, "Bıdık");
+        let seat = w.seat("Bıdık");
+        let id = w.host().session(seat).unwrap();
+        w.model.manager.set_resume_id(id, Some("0b7f3a52-1111-4222-8333-444455556666".into()));
         w.write("merhaba");
         w.key(AppKey::Enter);
         w.restart();
@@ -1176,8 +1203,40 @@ mod tests {
         assert!(w.model.manager.sessions().is_empty());
         w.hit(HitTarget::FeatureEntry(FEATURE));
         w.hit(HitTarget::RoomDialogRoom(0));
+        w.hit(HitTarget::None);
+        assert!(w.model.ui.room_dialog.is_some(), "a click beside it is no answer");
+        let me = w.host().me();
+        assert!(!w.host().room().permissions_confirmed(me));
         w.key(AppKey::Enter);
+        assert!(w.host().room().permissions_confirmed(me));
         assert_eq!((w.room().rows.len(), w.room().seats.len()), (1, 2));
+        assert_eq!(w.host().resume(seat), Some("0b7f3a52-1111-4222-8333-444455556666"), "it goes on in its conversation");
+    }
+
+    #[test]
+    fn commands_are_only_allowed_together_with_requests() {
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut w = Window::new();
+        w.create();
+        w.hit(HitTarget::RoomAddAgent);
+        let row = |w: &Window| match &w.model.ui.room_dialog {
+            Some(RoomDialog::AddAgent(d)) => (d.permission.requests, d.permission.commands),
+            other => panic!("no pop-up: {other:?}"),
+        };
+        assert_eq!(row(&w), (false, false));
+        w.hit(HitTarget::RoomDialogPermission(0, Permission::Commands));
+        assert_eq!(row(&w), (true, true));
+        w.hit(HitTarget::RoomDialogPermission(0, Permission::Requests));
+        assert_eq!(row(&w), (false, false));
+        w.hit(HitTarget::RoomDialogPermission(0, Permission::Requests));
+        let Some(RoomDialog::AddAgent(d)) = &mut w.model.ui.room_dialog else {
+            unreachable!();
+        };
+        d.kinds.iter_mut().for_each(|k| k.1 = true);
+        w.hit(HitTarget::RoomDialogKind(UiAgent::Claude));
+        w.hit(HitTarget::RoomDialogOk);
+        let seat = w.host().room().seat(w.seat("Bıdık")).unwrap();
+        assert_eq!(seat.permissions, AgentPermissions { external_requests: true, commands: false });
     }
 
     #[test]
@@ -1241,6 +1300,8 @@ mod tests {
 
         // Closing its tab ends the session; the seat waits for a restart.
         w.hit(HitTarget::TabClose(0));
+        w.model.tick_room(std::time::Instant::now(), now_ms());
+        assert_eq!(w.host().session(seat), None);
         w.hit(HitTarget::RoomTab);
         w.hit(HitTarget::RoomSeatMenu(seat.0));
         assert_eq!(w.model.ui.room_menu.as_ref().unwrap().items.len(), 2);
@@ -1260,6 +1321,63 @@ mod tests {
     }
 
     #[test]
+    fn the_answer_to_another_question_does_not_close_the_room() {
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut w = Window::new();
+        w.create();
+        w.add(UiAgent::Claude, "Bıdık");
+        w.hit(HitTarget::RoomClose);
+        w.key(AppKey::Escape);
+        let id = w.host().session(w.seat("Bıdık")).unwrap();
+        w.hit(HitTarget::SessionRow(id.as_ui_id()));
+        let ctrl_shift = KeyMods { ctrl: true, shift: true, alt: false };
+        w.model.reduce(AppEvent::KeyPress { key: AppKey::Char("w".into()), text: None, mods: ctrl_shift });
+        assert!(w.model.ui.confirm.as_ref().is_some_and(|c| c.title.starts_with("Oturum")));
+        w.hit(HitTarget::ConfirmOk);
+        assert!(w.model.room.is_some() && w.model.manager.sessions().is_empty());
+    }
+
+    #[test]
+    fn enter_answers_a_question_while_no_session_is_shown() {
+        let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut w = Window::new();
+        w.create();
+        w.add(UiAgent::Claude, "Bıdık");
+        for in_room in [true, false] {
+            if !in_room {
+                w.model.room.as_mut().unwrap().front = false;
+                w.model.sync_ui();
+                assert!(matches!(w.model.ui.content, MainContent::Welcome { .. }));
+            }
+            w.model.reduce(AppEvent::CloseRequested);
+            w.key(AppKey::Left);
+            assert!(w.model.ui.confirm.is_some() && !w.model.ui.picker.open);
+            w.key(AppKey::Escape);
+            assert!(w.model.ui.confirm.is_none());
+        }
+        w.model.reduce(AppEvent::CloseRequested);
+        let effects = w.key(AppKey::Enter);
+        assert!(effects.exit_app && !w.model.ui.picker.open);
+    }
+
+    #[test]
+    fn the_window_is_drawn_again_only_when_the_room_changed() {
+        let mut w = Window::new();
+        w.create();
+        assert!(!w.model.sync_room());
+        let host = &mut w.model.room.as_mut().unwrap().host;
+        let me = host.me();
+        let seat = host.add_agent(AgentKind::Claude, "Bıdık", &w.dir).unwrap();
+        assert!(w.model.sync_room());
+        assert!(!w.model.sync_room());
+        let host = &mut w.model.room.as_mut().unwrap().host;
+        host.act(|room| room.set_mode(me, seat, WriteMode::Free)).unwrap();
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        assert!(w.model.tick_room(later, now_ms()));
+        assert!(!w.model.tick_room(later + std::time::Duration::from_secs(1), now_ms()));
+    }
+
+    #[test]
     fn what_cannot_work_is_refused_with_a_reason() {
         let _guard = MODEL_PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut w = Window::new();
@@ -1272,6 +1390,14 @@ mod tests {
         assert!(w.start_dialog().my_name.error.is_some() && !w.start_dialog().can_create);
         w.key(AppKey::Backspace);
         w.key(AppKey::Backspace);
+        assert!(w.start_dialog().can_create);
+        w.key(AppKey::Tab);
+        for _ in 0..3 {
+            w.key(AppKey::Backspace);
+        }
+        w.key(AppKey::Space);
+        assert!(!w.start_dialog().can_create, "a blank name is no name");
+        w.write("Oda");
         w.key(AppKey::Enter);
         assert!(w.model.room.is_some());
 
@@ -1299,6 +1425,28 @@ mod tests {
         assert_eq!(nick(&w), "Jöle2");
         w.hit(HitTarget::RoomDialogKind(UiAgent::Claude));
         assert_eq!(nick(&w), "Bıdık");
+        for _ in 0..5 {
+            w.key(AppKey::Backspace);
+        }
+        w.write("Kaptan");
+        w.hit(HitTarget::RoomDialogKind(UiAgent::Agy));
+        assert_eq!(nick(&w), "Kaptan", "a typed nickname is kept");
+        let ctrl = KeyMods { ctrl: true, ..PLAIN };
+        let typed = |mods| AppEvent::KeyPress { key: AppKey::Char("b".into()), text: Some("b".into()), mods };
+        w.model.reduce(typed(ctrl));
+        assert_eq!(nick(&w), "Kaptan", "a shortcut is not a letter");
+        w.model.reduce(typed(KeyMods { alt: true, ..ctrl }));
+        assert_eq!(nick(&w), "Kaptanb", "AltGr writes letters");
+        for here in [true, false] {
+            if let Some(RoomDialog::AddAgent(d)) = &mut w.model.ui.room_dialog {
+                d.kinds.iter_mut().for_each(|k| k.1 = here);
+            }
+            w.hit(HitTarget::RoomDialogKind(UiAgent::Claude));
+            let Some(RoomDialog::AddAgent(d)) = &w.model.ui.room_dialog else {
+                unreachable!();
+            };
+            assert_eq!(d.can_add, here, "only what is installed can be added");
+        }
         w.model.reduce(AppEvent::FolderPicked(crate::model::FolderPickOutcome::Selected(w.dir.join("yok"))));
         w.hit(HitTarget::RoomDialogOk);
         assert!(w.model.ui.room_dialog.is_some(), "the folder is not there");
@@ -1310,6 +1458,9 @@ mod tests {
         let mut w = Window::new();
         w.create();
         w.add(UiAgent::Claude, "Bıdık");
+        w.write("@");
+        assert_eq!(w.room().composer.suggestions.len(), 1, "one agent is not everybody");
+        w.key(AppKey::Backspace);
         w.add(UiAgent::Codex, "Zilli");
         w.write("@");
         assert_eq!(w.room().composer.suggestions.len(), 3);
@@ -1331,7 +1482,34 @@ mod tests {
         assert_eq!(w.room().composer.text, "@hepsi @zi bir\niki @Zilli ");
         w.hit(HitTarget::RoomSend);
         assert_eq!(w.room().rows.len(), 1);
+        w.write("@zilli");
+        assert!(w.room().composer.suggestions.is_empty(), "nothing is left to complete");
+        w.key(AppKey::Backspace);
+        assert_eq!(w.room().composer.suggestions.len(), 1);
+        w.model.reduce(AppEvent::KeyPress { key: AppKey::Left, text: None, mods: KeyMods { shift: true, ..PLAIN } });
+        assert!(w.room().composer.suggestions.is_empty(), "marked text is not completed");
+        w.write(" ");
+        w.model.room.as_mut().unwrap().edit = crate::text_edit::TextEdit::default();
+
+        // A tag put in front of a word does not get a second space.
+        w.write("@z bak");
+        for _ in 0..4 {
+            w.key(AppKey::Left);
+        }
+        w.key(AppKey::Enter);
+        assert_eq!(w.room().composer.text, "@Zilli bak");
+
+        // Letters typed into the search stay out of the message.
+        w.model.ui.search_focused = true;
+        w.write("ara");
+        assert_eq!(w.room().composer.text, "@Zilli bak");
+        w.model.ui.search_focused = false;
         w.hit(HitTarget::RoomSend);
-        assert_eq!(w.room().rows.len(), 1, "an empty message is not sent");
+        w.write("  boşluklu  ");
+        w.key(AppKey::Enter);
+        let last = w.host().room().recent(1).last().map(|m| m.text.clone());
+        assert_eq!(last.as_deref(), Some("boşluklu"));
+        w.hit(HitTarget::RoomSend);
+        assert_eq!(w.room().rows.len(), 3, "an empty message is not sent");
     }
 }

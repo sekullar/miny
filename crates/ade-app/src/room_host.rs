@@ -52,7 +52,7 @@ struct Link {
     told: Option<Told>,
     /// Running sub-agents and their numbers in the room.
     helpers: Vec<(AgentKind, String, u32)>,
-    /// Messages read since it last wrote.
+    /// Messages of others read since it last wrote.
     just_read: usize,
 }
 
@@ -444,7 +444,7 @@ impl RoomHost {
             RoomTool::Read => {
                 let page = self.act(|room| room.read(seat))?;
                 let first = self.links.get_mut(&seat).is_some_and(|l| {
-                    l.just_read += page.messages.len();
+                    l.just_read += page.messages.iter().filter(|m| m.from != seat).count();
                     !page.messages.is_empty() && !std::mem::replace(&mut l.rules_told, true)
                 });
                 Ok(room_text::page(&self.room, seat, &page, first))
@@ -846,6 +846,19 @@ pub(crate) mod tests {
         d.doing[0] = Idle;
         d.pass(10);
         assert_eq!(d.pass(IDLE_SETTLE_MS), [CLAUDE]);
+    }
+
+    #[test]
+    fn the_end_of_a_mood_is_waited_for() {
+        let mut d = Desk::new("mood");
+        d.pass(60_000);
+        assert_eq!(d.host.next_due(), None);
+        let (seat, now) = (d.bidik, d.now);
+        d.host.act(|room| room.set_mood(seat, ade_room::Mood::Happy, now)).unwrap();
+        d.pass(3_000);
+        assert_eq!(d.host.next_due(), Some(now + 6_000));
+        d.pass(3_000);
+        assert_eq!(d.host.next_due(), None);
     }
 
     #[test]

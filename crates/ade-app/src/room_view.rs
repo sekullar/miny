@@ -120,13 +120,11 @@ fn shown_state(display: Display) -> (SeatState, &'static str) {
 fn rows(host: &RoomHost, count: usize) -> Vec<RoomRow> {
     let room = host.room();
     let messages = room.recent(count);
-    let first = messages.first().map_or(0, |m| m.seq);
     let released: BTreeMap<u64, &Handoff> =
         room.handoffs().iter().filter_map(|job| Some((job.message_seq?, job))).collect();
     let mut children: BTreeMap<u64, Vec<&ade_room::Child>> = BTreeMap::new();
     for child in room.children() {
-        // One that started before the first message shown belongs to what is further up.
-        if let Some(after) = host.child_after(child.id).filter(|after| *after >= first) {
+        if let Some(after) = host.child_after(child.id) {
             children.entry(after).or_default().push(child);
         }
     }
@@ -508,6 +506,11 @@ mod tests {
             ["Bıdık (2 mesaj okudu): Tamam.", "-- Bıdık buraya kadar okudu", "ben: Token süresi 1 saat."]
         );
         assert!(!t.view.rows.iter().any(|r| matches!(r, RoomRow::ReadUpTo(s) if s.contains("Zilli"))));
+        t.say("@Bıdık yaz bunu");
+        t.pass();
+        t.call(BIDIK, RoomTool::Read);
+        t.call(BIDIK, RoomTool::Say { text: "Yazdım.".into() });
+        assert_eq!(t.lines().last().unwrap(), "Bıdık (2 mesaj okudu): Yazdım.", "counted from its last message");
     }
 
     #[test]
@@ -526,6 +529,27 @@ mod tests {
         let zilli = t.zilli;
         t.host.act(|room| room.set_mode(me, zilli, WriteMode::Free)).unwrap();
         assert_eq!(t.lines()[1], "-- Bıdık buraya kadar okudu");
+        t.call(BIDIK, RoomTool::Read);
+        t.call(BIDIK, RoomTool::Say { text: "Olur.".into() });
+        assert_eq!(t.lines().last().unwrap(), "Bıdık: Olur.", "reading the one message it answers is no news");
+    }
+
+    #[test]
+    fn a_job_that_was_taken_back_is_not_unread() {
+        let mut t = Table::new();
+        let task = ToolTask { title: "Giriş".into(), writer: "Bıdık".into(), reviewer: None, area: "src".into() };
+        t.call(BIDIK, RoomTool::PlanPropose { body: "Plan".into(), tasks: vec![task] });
+        let me = t.host.me();
+        t.host.act(|room| room.approve_plan(me, 1)).unwrap();
+        t.say("@Zilli hazır ol");
+        t.pass();
+        t.call(ZILLI, RoomTool::Read);
+        let give = RoomTool::WorkGive { to: "Zilli".into(), task: 1, title: "test".into(), area: "src/t".into() };
+        t.call(BIDIK, give);
+        let marks = |t: &mut Table| t.lines().iter().filter(|l| l.contains("Zilli buraya kadar")).count();
+        assert_eq!(marks(&mut t), 1);
+        t.host.act(|room| room.cancel_handoff(me, 1)).unwrap();
+        assert_eq!(marks(&mut t), 0);
     }
 
     #[test]

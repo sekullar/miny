@@ -3544,7 +3544,7 @@ impl AppModel {
             .manager
             .sessions()
             .iter()
-            .filter(|session| !session.info.tab_open && self.room_nick(session.info.id).is_none())
+            .filter(|session| !session.info.tab_open)
             .map(|session| {
                 (
                     session.info.agent,
@@ -5716,6 +5716,7 @@ impl AppModel {
             self.remember_all_sessions();
             self.clean_exit_previous = true;
             self.exit_state_snapshot = Some(self.snapshot_persisted_state());
+            self.leave_room_at_exit();
             self.manager.clear();
             self.views.clear();
             self.active_session = None;
@@ -6018,6 +6019,7 @@ impl AppModel {
                     self.remember_all_sessions();
                     self.clean_exit_previous = true;
                     self.exit_state_snapshot = Some(self.snapshot_persisted_state());
+                    self.leave_room_at_exit();
                     self.manager.clear();
                     self.views.clear();
                     self.active_session = None;
@@ -6831,22 +6833,6 @@ impl AppModel {
                 _ => {}
             }
         }
-        if self.active_session.is_none() && matches!(&key, AppKey::Left | AppKey::Right) {
-            self.open_picker();
-            let len = AgentKind::ALL.len();
-            let index = self.ui.picker.agent.index();
-            let next = if key == AppKey::Right {
-                (index + 1) % len
-            } else {
-                (index + len - 1) % len
-            };
-            self.ui.picker.agent = AgentKind::from_index(next).unwrap_or(AgentKind::Claude);
-            return Effects::damage(DamageKind::Chrome);
-        }
-        if self.active_session.is_none() && key == AppKey::Enter && !self.ui.picker.open {
-            self.open_picker();
-            return self.reduce_hit(HitTarget::PickerStart, (0.0, 0.0));
-        }
         if self.ui.confirm.is_some() {
             return match key {
                 AppKey::Escape => self.reduce_hit(HitTarget::ConfirmCancel, (0.0, 0.0)),
@@ -6875,6 +6861,25 @@ impl AppModel {
                 AppKey::Enter => self.reduce_hit(HitTarget::McpSave, (0.0, 0.0)),
                 _ => Effects::damage(DamageKind::None),
             };
+        }
+
+        // Shortcuts of the welcome screen. An open question or panel has the keys first.
+        let nothing_shown = self.active_session.is_none() && !self.room_in_front();
+        if nothing_shown && matches!(&key, AppKey::Left | AppKey::Right) {
+            self.open_picker();
+            let len = AgentKind::ALL.len();
+            let index = self.ui.picker.agent.index();
+            let next = if key == AppKey::Right {
+                (index + 1) % len
+            } else {
+                (index + len - 1) % len
+            };
+            self.ui.picker.agent = AgentKind::from_index(next).unwrap_or(AgentKind::Claude);
+            return Effects::damage(DamageKind::Chrome);
+        }
+        if nothing_shown && key == AppKey::Enter && !self.ui.picker.open {
+            self.open_picker();
+            return self.reduce_hit(HitTarget::PickerStart, (0.0, 0.0));
         }
 
         if self.ui.context_menu.is_some() && key == AppKey::Escape {

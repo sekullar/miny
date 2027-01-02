@@ -540,6 +540,9 @@ mod tests {
 
     #[test]
     fn keys_edit_the_text_and_leave_the_rest_to_the_caller() {
+        for key in [AppKey::Up, AppKey::Down] {
+            assert!(TextEdit::default().key(&key, None, KeyMods::default()).is_none(), "an agent's menu may want it");
+        }
         let mut e = TextEdit::default();
         let changed = Some(Edited { redraw: true, copy: None });
         for c in ["ş", "u"] {
