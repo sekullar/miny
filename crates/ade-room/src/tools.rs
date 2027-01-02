@@ -118,7 +118,7 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         name: "room_read",
-        about: "Read the room messages you have not seen yet. Call it again while `more` is true.",
+        about: "Read the room messages you have not seen yet. Call it again while it says that more are waiting.",
         args: &[],
     },
     Spec {
