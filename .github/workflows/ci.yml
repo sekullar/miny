@@ -17,6 +17,15 @@ jobs:
       - run: rustup show active-toolchain
       - run: cargo test --workspace --no-fail-fast
 
+  room-macos:
+    # The room's rules must work on macOS from the start.
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain
+      - run: cargo test -p ade-room
+
   macos:
     # Lists what still has to be ported; it is not expected to pass yet.
     runs-on: macos-latest

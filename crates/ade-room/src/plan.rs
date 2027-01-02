@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::room::{MAX_MESSAGE_BYTES, Room};
+use crate::room::Room;
 use crate::seat::{PersonId, RoomError, SeatId};
 
 /// Maximum byte length of a plan body (64 KiB).
@@ -11,6 +11,8 @@ pub const MAX_PLAN_BODY_BYTES: usize = 64 * 1024;
 pub const MAX_PLAN_TASKS: usize = 100;
 /// Maximum length of a task title in Unicode scalar values.
 pub const MAX_TASK_TITLE_CHARS: usize = 200;
+/// Maximum byte length of a task's progress note.
+pub const MAX_TASK_NOTE_BYTES: usize = 4 * 1024;
 /// Maximum byte length of a task area path.
 pub const MAX_AREA_BYTES: usize = 512;
 /// Maximum byte length of each text field in [`ProjectCard`].
@@ -185,6 +187,8 @@ impl Room {
         });
         self.required_approvers = self.people.keys().copied().collect();
         self.approvals.clear();
+        self.forget_answers();
+        self.recheck_handoffs();
 
         Ok(version)
     }
@@ -218,6 +222,7 @@ impl Room {
         self.next_plan_version = self.next_plan_version.saturating_add(1);
         plan.version = version;
         self.approvals.clear();
+        self.recheck_handoffs();
         Ok(())
     }
 
@@ -304,7 +309,7 @@ impl Room {
         if existing.draft.writer != by {
             return Err(RoomError::NotWriter);
         }
-        if note.len() > MAX_MESSAGE_BYTES {
+        if note.len() > MAX_TASK_NOTE_BYTES {
             return Err(RoomError::TooLong);
         }
 

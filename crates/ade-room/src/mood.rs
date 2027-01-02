@@ -7,6 +7,8 @@ use crate::seat::{RoomError, SeatId, SeatKind};
 pub const MOOD_DURATION_MS: u64 = 6_000;
 /// Number of consecutive identical failures required to trigger [`Mood::Angry`].
 pub const ANGRY_FAILURE_STREAK: u32 = 3;
+/// Maximum length of a remembered failure signature in characters.
+const MAX_SIGNATURE_CHARS: usize = 500;
 
 /// Transient emotional reaction displayed on a seat's avatar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -159,6 +161,7 @@ impl Room {
                 rt.mood.active_mood = Some((Mood::Happy, now_ms));
             }
             AgentEvent::Failed { signature } => {
+                let signature = clip(&signature, MAX_SIGNATURE_CHARS);
                 if rt.mood.last_failure_sig.as_deref() == Some(signature.as_str()) {
                     rt.mood.failure_streak = rt.mood.failure_streak.saturating_add(1);
                 } else {

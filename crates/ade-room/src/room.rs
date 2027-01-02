@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::gate::{GateState, Turn};
+use crate::gate::{GateState, MAX_ASKERS, Turn};
 use crate::handoff::HandoffStore;
 use crate::mood::MoodState;
 use crate::plan::{FolderState, Plan, ProjectCard, TaskState};
@@ -95,11 +95,29 @@ pub(crate) struct SeatRuntime {
     pub(crate) activity: Activity,
     pub(crate) pending_tag: Option<u64>,
     pub(crate) external_tag_seq: u64,
+    /// Names behind unread foreign tags with the number of their latest one, oldest first.
+    pub(crate) external_askers: Vec<(u64, String)>,
+    /// Last message of the latest external wake. Above the cursor it has not been read yet.
+    pub(crate) external_upto: u64,
     pub(crate) unread_own_tags: Vec<(u64, SeatId)>,
     pub(crate) granted_upto: u64,
     pub(crate) last_permissions: Option<AgentPermissions>,
     pub(crate) mood: MoodState,
     pub(crate) turn: Option<Turn>,
+}
+
+impl SeatRuntime {
+    pub(crate) fn note_external_tag(&mut self, seq: u64, asker: &str) {
+        self.external_tag_seq = self.external_tag_seq.max(seq);
+        if let Some(entry) = self.external_askers.iter_mut().find(|(_, n)| n == asker) {
+            entry.0 = entry.0.max(seq);
+            return;
+        }
+        if self.external_askers.len() >= MAX_ASKERS {
+            self.external_askers.remove(0);
+        }
+        self.external_askers.push((seq, asker.to_owned()));
+    }
 }
 
 /// Pure state machine governing a shared Miny room.
@@ -331,7 +349,8 @@ impl Room {
             kind: SeatKind::Agent(kind),
             mode: WriteMode::Tagged,
             permissions: AgentPermissions::default(),
-            cursor: 0,
+            // Older messages were not written to this agent; `recent` still shows them.
+            cursor: self.next_seq.saturating_sub(1),
         });
         self.runtime.insert(seat_id, SeatRuntime::default());
 
@@ -355,6 +374,7 @@ impl Room {
         if let Some(target) = self.seats.iter_mut().find(|s| s.id == seat) {
             target.name = name.to_owned();
         }
+        self.note_foreign_tags(seat);
         Ok(())
     }
 
@@ -385,7 +405,7 @@ impl Room {
         };
         rt.activity = activity;
         if activity == Activity::Absent {
-            self.drop_turn(seat);
+            self.session_lost(seat);
         }
         Ok(())
     }
@@ -421,6 +441,7 @@ impl Room {
         // A message written while serving an external request carries that request on.
         let asked_by = self.external_turn(from).map(|t| t.asked_by.clone());
         let msg_external = asked_by.is_some();
+        let asker = asked_by.clone().unwrap_or_else(|| sender_name.clone());
 
         self.total_message_bytes = self.total_message_bytes.saturating_add(text.len());
         self.messages.push(Message {
@@ -460,7 +481,7 @@ impl Room {
                 if matched && let Some(rt) = self.runtime.get_mut(&target.id) {
                     rt.pending_tag = Some(seq);
                     if sender_owner != target.owner || msg_external {
-                        rt.external_tag_seq = rt.external_tag_seq.max(seq);
+                        rt.note_external_tag(seq, &asker);
                     } else {
                         rt.unread_own_tags.push((seq, from));
                     }
@@ -519,16 +540,20 @@ impl Room {
             // All messages in (cursor, granted_upto] were pruned from the log.
             granted_upto
         };
-        // Reading somebody else's tag outside its wake still counts as serving that request.
-        let external_seq = self.runtime.get(&seat).map_or(0, |rt| rt.external_tag_seq);
-        if external_seq > cursor && self.external_turn(seat).is_none() {
-            self.start_turn(seat, external_seq, true);
+        // Reading somebody else's request outside its wake still counts as serving it.
+        let external = self.runtime.get(&seat).is_some_and(|rt| {
+            rt.external_upto > cursor
+                || (rt.external_tag_seq > cursor && rt.external_tag_seq <= granted_upto)
+        });
+        if external && self.external_turn(seat).is_none() {
+            self.start_turn(seat, granted_upto, true);
         }
         if let Some(target_mut) = self.seats.get_mut(idx) {
             target_mut.cursor = new_cursor;
         }
         if let Some(rt_mut) = self.runtime.get_mut(&seat) {
             rt_mut.unread_own_tags.retain(|(seq, _)| *seq > new_cursor);
+            rt_mut.external_askers.retain(|(seq, _)| *seq > new_cursor);
         }
 
         Ok(ReadPage {
@@ -596,7 +621,8 @@ impl Room {
                     let Some(tag_seq) = rt.pending_tag else {
                         continue;
                     };
-                    (tag_seq, rt.external_tag_seq > seat.cursor)
+                    let unread = rt.external_tag_seq.max(rt.external_upto);
+                    (tag_seq, unread > seat.cursor)
                 }
                 WriteMode::Free => {
                     let upto = last_seq;
@@ -613,6 +639,9 @@ impl Room {
             if let Some(rt_mut) = self.runtime.get_mut(&seat.id) {
                 rt_mut.pending_tag = None;
                 rt_mut.granted_upto = rt_mut.granted_upto.max(upto);
+                if external {
+                    rt_mut.external_upto = rt_mut.external_upto.max(upto);
+                }
             }
 
             wakes.push(Wake {
@@ -651,6 +680,36 @@ impl Room {
 
     fn seat_owner(&self, id: SeatId) -> Option<PersonId> {
         self.seats.iter().find(|s| s.id == id).map(|s| s.owner)
+    }
+
+    /// Counts unread messages from others that already carried this seat's current name.
+    fn note_foreign_tags(&mut self, seat: SeatId) {
+        let Some(target) = self.seats.iter().find(|s| s.id == seat) else {
+            return;
+        };
+        let folded = fold_name(&target.name);
+        let start = self.messages.partition_point(|m| m.seq <= target.cursor);
+        let found: Vec<(u64, String)> = self
+            .messages
+            .get(start..)
+            .unwrap_or(&[])
+            .iter()
+            .filter(|m| m.external || self.seat_owner(m.from) != Some(target.owner))
+            .filter(|m| {
+                parse_tags(&m.text)
+                    .iter()
+                    .any(|t| matches!(t, Tag::Name(name) if *name == folded))
+            })
+            .map(|m| {
+                let asker = m.asked_by.as_ref().unwrap_or(&m.from_name);
+                (m.seq, asker.clone())
+            })
+            .collect();
+        if let Some(rt) = self.runtime.get_mut(&seat) {
+            for (seq, asker) in found {
+                rt.note_external_tag(seq, &asker);
+            }
+        }
     }
 
     fn prune_messages(&mut self) {

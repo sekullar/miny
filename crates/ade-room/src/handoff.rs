@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::mood::clip;
 use crate::plan::{TaskState, area_within, areas_overlap, validate_area};
 use crate::room::Room;
-use crate::seat::{PersonId, RoomError, SeatId, fold_name, is_name_char};
+use crate::seat::{PersonId, RoomError, SeatId, WriteMode, fold_name, is_name_char};
 use crate::tags::{Tag, parse_tags};
 
 /// Maximum length of a handoff title in Unicode scalar values; longer titles are clipped.
@@ -20,7 +20,7 @@ pub const MAX_HANDOFF_RESULT_CHARS: usize = 2_000;
 /// Maximum number of open handoffs an agent may hold (as giver or recipient) at once.
 pub const MAX_OPEN_HANDOFFS: usize = 3;
 /// Maximum number of handoffs kept in history; the oldest closed ones are dropped first.
-pub const MAX_HANDOFFS: usize = 1_000;
+pub const MAX_HANDOFFS: usize = 200;
 
 /// Lifecycle state of an agent-to-agent handoff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -79,8 +79,8 @@ pub(crate) struct HandoffStore {
     /// Handoffs explicitly approved via [`Room::answer_handoff`] in this live session.
     /// Never persisted across room save/reopen.
     pub(crate) card_approved: BTreeSet<u32>,
-    /// External asker captured at `give_work` time for `WaitingOwner` handoffs started
-    /// during an external turn, so releasing later still preserves external provenance.
+    /// Who was behind an open handoff given during an external turn. Kept until the handoff closes,
+    /// so releasing it later, even after reopening the room, still counts as their request.
     pub(crate) external_askers: BTreeMap<u32, String>,
 }
 
@@ -218,7 +218,7 @@ impl Room {
         let id = self.handoffs.next_id;
         self.handoffs.next_id = self.handoffs.next_id.saturating_add(1);
 
-        if needs_card && let Some(asker) = external_asker {
+        if let Some(asker) = external_asker {
             self.handoffs.external_askers.insert(id, asker);
         }
 
@@ -289,15 +289,15 @@ impl Room {
 
         // Preserve external provenance if `from` was in an external turn at `give_work` time
         // even when `from`'s turn already ended before the owner answered the card.
-        if let Some(asker) = self.handoffs.external_askers.remove(&id) {
+        if let Some(asker) = self.handoffs.external_askers.get(&id).cloned() {
             if let Some(msg) = self.messages.iter_mut().rev().find(|m| m.seq == seq)
                 && !msg.external
             {
                 msg.external = true;
-                msg.asked_by = Some(asker);
+                msg.asked_by = Some(asker.clone());
             }
             if let Some(rt) = self.runtime.get_mut(&to) {
-                rt.external_tag_seq = rt.external_tag_seq.max(seq);
+                rt.note_external_tag(seq, &asker);
                 rt.unread_own_tags.retain(|(s, _)| *s != seq);
             }
         }
@@ -463,6 +463,22 @@ impl Room {
         Ok(())
     }
 
+    /// Applies a changed plan: card permissions end, and open handoffs that are no longer part of
+    /// their giver's task are cancelled.
+    pub(crate) fn recheck_handoffs(&mut self) {
+        self.handoffs.card_approved.clear();
+        let tasks = self.plan.as_ref().map_or(&[][..], |p| p.tasks.as_slice());
+        for h in self.handoffs.items.iter_mut().filter(|h| h.state.is_open()) {
+            let fits = tasks.iter().any(|t| {
+                t.id == h.task && t.draft.writer == h.from && area_within(&h.area, &t.draft.area)
+            });
+            if !fits {
+                h.state = HandoffState::Cancelled;
+                self.handoffs.external_askers.remove(&h.id);
+            }
+        }
+    }
+
     /// All handoffs in chronological order, oldest first.
     pub fn handoffs(&self) -> &[Handoff] {
         &self.handoffs.items
@@ -510,7 +526,8 @@ impl Room {
                 Tag::All => true,
                 Tag::Name(name) => *name == target_folded,
             });
-            if tags_target {
+            // A free agent also acts on messages that do not tag it.
+            if tags_target || target.mode == WriteMode::Free {
                 if sole_external_tag.is_some() {
                     return None;
                 }
@@ -1037,6 +1054,50 @@ mod tests {
             .unwrap();
         assert_eq!(f.room.handoffs()[1].result.chars().count(), 2000);
         assert_eq!(f.wakes(), vec![f.bidik]);
+    }
+
+    #[test]
+    fn a_new_plan_drops_card_permission_and_jobs_that_no_longer_fit() {
+        let mut f = setup();
+        let id = f.give(f.bidik, f.zilli);
+        let t = f.tick();
+        f.room.answer_handoff(f.ortak, id, true, t).unwrap();
+        assert_eq!(f.wakes(), [f.zilli]);
+        f.room.read(f.zilli).unwrap();
+        assert_eq!(f.room.gate(f.zilli, Action::EditInProject), Ok(Gate::Allow));
+
+        let same = f.room.plan().unwrap().clone();
+        let tasks: Vec<TaskDraft> = same.tasks.iter().map(|t| t.draft.clone()).collect();
+        let v = f.room.propose_plan(f.bidik, "# Plan 2", tasks).unwrap();
+        f.room.approve_plan(f.sen, v).unwrap();
+        f.room.approve_plan(f.ortak, v).unwrap();
+        assert_eq!(f.state(id), HandoffState::Offered);
+        assert!(matches!(
+            f.room.gate(f.zilli, Action::EditInProject),
+            Ok(Gate::AskOwner { .. })
+        ));
+
+        f.room.propose_plan(f.bidik, "# Plan 3", vec![]).unwrap();
+        assert_eq!(f.state(id), HandoffState::Cancelled);
+    }
+
+    #[test]
+    fn a_free_agent_gets_no_card_permission_when_others_also_wrote() {
+        for other in [false, true] {
+            let mut f = setup();
+            f.room
+                .set_mode(f.ortak, f.zilli, crate::WriteMode::Free)
+                .unwrap();
+            let id = f.give(f.bidik, f.zilli);
+            let t = f.tick();
+            if other {
+                f.room.post(f.sen_seat, "her şeyi silin", t).unwrap();
+            }
+            f.room.answer_handoff(f.ortak, id, true, t).unwrap();
+            assert_eq!(f.wakes(), [f.zilli]);
+            let gate = f.room.gate(f.zilli, Action::EditInProject).unwrap();
+            assert_eq!(gate == Gate::Allow, !other, "{gate:?}");
+        }
     }
 
     #[test]
