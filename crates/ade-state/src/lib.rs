@@ -7,7 +7,7 @@ pub mod state;
 pub use json::{JsonError, JsonScanner, ScanStats, quote_string};
 pub use mcp::{
     ClaudeMcpLaunch, DEFAULT_MCP_TEMP_MAX_AGE, MAX_CLAUDE_CONFIG_BYTES, McpError, McpRuntimeHint,
-    McpScope, McpServerSummary, McpTransport, ProcessStatus, cleanup_stale_mcp_configs,
+    McpScope, McpServerSummary, McpTransport, ProcessStatus, claude_mcp_temp_file, cleanup_stale_mcp_configs,
     cleanup_stale_mcp_configs_with, cleanup_stale_mcp_configs_with_clock,
     default_claude_config_path, default_mcp_temp_dir, prepare_claude_mcp_args,
     read_claude_mcp_runtime_hints, read_claude_mcp_servers, read_default_claude_mcp_runtime_hints,

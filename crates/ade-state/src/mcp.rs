@@ -818,27 +818,7 @@ pub fn prepare_claude_mcp_args(
     }
     payload.push_str("}}");
 
-    let safe_key: String = session_key
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let stem = if safe_key.is_empty() {
-        "session".to_owned()
-    } else {
-        safe_key
-    };
-    let seq = MCP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let temp_file = match current_process_start_time().and_then(system_time_to_unix_ms) {
-        Some(ct_ms) => temp_dir.join(format!("claude-mcp-{stem}-pid{pid}-ct{ct_ms}-{seq}.json")),
-        None => temp_dir.join(format!("claude-mcp-{stem}-pid{pid}-{seq}.json")),
-    };
+    let temp_file = claude_mcp_temp_file(temp_dir, session_key);
 
     if write_file_atomic(&temp_file, payload.as_bytes()).is_err() {
         return ClaudeMcpLaunch::WriteFailed {
@@ -976,6 +956,30 @@ where
             }
             false
         }
+    }
+}
+
+/// A new file name for `--mcp-config` in the form that [`cleanup_stale_mcp_configs`] removes after
+/// a crash.
+pub fn claude_mcp_temp_file(temp_dir: &Path, session_key: &str) -> PathBuf {
+    let mut stem: String = session_key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if stem.is_empty() {
+        stem.push_str("session");
+    }
+    let seq = MCP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    match current_process_start_time().and_then(system_time_to_unix_ms) {
+        Some(ct_ms) => temp_dir.join(format!("claude-mcp-{stem}-pid{pid}-ct{ct_ms}-{seq}.json")),
+        None => temp_dir.join(format!("claude-mcp-{stem}-pid{pid}-{seq}.json")),
     }
 }
 

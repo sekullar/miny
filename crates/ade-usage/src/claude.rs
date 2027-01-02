@@ -92,35 +92,36 @@ pub fn default_claude_sessions_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".claude").join("sessions"))
 }
 
-/// Locate the `miny-status` helper executable without downloading or modifying user files.
-pub fn resolve_miny_status_bin() -> Option<PathBuf> {
-    if let Some(override_val) = env::var_os("MINY_STATUS_BIN") {
+/// Locate a Miny helper executable (`name`, with `.exe` appended on Windows) without
+/// downloading or modifying user files.
+pub fn resolve_helper_bin(name: &str, env_var: &str) -> Option<PathBuf> {
+    if let Some(override_val) = env::var_os(env_var) {
         let p = PathBuf::from(override_val);
         return p.is_file().then_some(p);
     }
 
     let bin_name = if cfg!(windows) {
-        "miny-status.exe"
+        format!("{name}.exe")
     } else {
-        "miny-status"
+        name.to_owned()
     };
 
     if let Ok(exe) = env::current_exe()
         && let Some(parent) = exe.parent()
     {
-        let sibling = parent.join(bin_name);
+        let sibling = parent.join(&bin_name);
         if sibling.is_file() {
             return Some(sibling);
         }
         // Installed layout: helpers live in a `bin` subfolder next to the main executable so the
         // install folder contains a single top-level executable.
-        let in_bin = parent.join("bin").join(bin_name);
+        let in_bin = parent.join("bin").join(&bin_name);
         if in_bin.is_file() {
             return Some(in_bin);
         }
         // During `cargo test`, test binaries live in `target/.../deps/`; check parent dir too.
         if let Some(grandparent) = parent.parent() {
-            let up_sibling = grandparent.join(bin_name);
+            let up_sibling = grandparent.join(&bin_name);
             if up_sibling.is_file() {
                 return Some(up_sibling);
             }
@@ -129,13 +130,18 @@ pub fn resolve_miny_status_bin() -> Option<PathBuf> {
 
     if let Some(path) = env::var_os("PATH") {
         for dir in env::split_paths(&path) {
-            let candidate = dir.join(bin_name);
+            let candidate = dir.join(&bin_name);
             if candidate.is_file() {
                 return Some(candidate);
             }
         }
     }
     None
+}
+
+/// Locate the `miny-status` helper executable without downloading or modifying user files.
+pub fn resolve_miny_status_bin() -> Option<PathBuf> {
+    resolve_helper_bin("miny-status", "MINY_STATUS_BIN")
 }
 
 fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Option<String> {

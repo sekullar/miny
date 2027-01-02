@@ -13,6 +13,9 @@ use std::{
 
 use ade_term::{Session as TermSession, SpawnOptions};
 
+pub mod room_launch;
+pub use room_launch::{RoomLaunch, remove_leftover, resolve_room_bin};
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct SessionId(pub u64);
 
@@ -135,6 +138,7 @@ pub struct ManagedSession {
     live_pid: Option<u32>,
     temp_settings_file: Option<PathBuf>,
     temp_mcp_file: Option<PathBuf>,
+    room_launch: Option<RoomLaunch>,
     selected_mcps: Vec<String>,
     descendant_images: Vec<String>,
     /// Other agent CLIs (`agy`, `codex`, `claude`) running inside this session's process tree,
@@ -703,6 +707,12 @@ fn prepare_claude_args(
     }
 }
 
+fn append_room_args(args: &mut Vec<String>, room_launch: Option<&RoomLaunch>) {
+    if let Some(launch) = room_launch {
+        args.extend(launch.args().iter().cloned());
+    }
+}
+
 fn folder_title(cwd: &Path) -> String {
     cwd.file_name()
         .unwrap_or(cwd.as_os_str())
@@ -850,6 +860,7 @@ impl SessionManager {
                 None,
                 None,
                 None,
+                None,
                 Vec::new(),
                 None,
                 config,
@@ -869,6 +880,66 @@ impl SessionManager {
         config: TerminalConfig,
     ) -> Result<SpawnOutcome, String> {
         self.spawn_named_inner(agent, cwd, None, true, name, env_var, false, None, config)
+    }
+
+    /// Starts an agent of an open room. Claude goes on in `resume_id`; everything else starts a new
+    /// conversation, because "the last one" of Codex or agy may belong to other work.
+    pub fn spawn_in_room(
+        &mut self,
+        agent: AgentKind,
+        cwd: PathBuf,
+        resume_id: Option<String>,
+        launch: RoomLaunch,
+        config: TerminalConfig,
+    ) -> Result<SessionId, String> {
+        let Some((name, env_var)) = agent.command() else {
+            return Err("Kabuk oturumu ortak odaya alınamaz.".to_owned());
+        };
+        let Some(path) = resolve_agent_executable(name, env_var) else {
+            return Err(format!("{} bulunamadı (PATH veya {env_var})", agent.label()));
+        };
+        let (program, raw_args) = command_invocation(path);
+        let base_args: Vec<String> = raw_args
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let is_claude = agent == AgentKind::Claude;
+        let resume_id = resume_id.filter(|r| is_claude && is_valid_resume_id(r));
+        let mut args = base_args.clone();
+        let (mut temp_settings_file, mut temp_mcp_file, mut launch_notice) = (None, None, None);
+        if is_claude {
+            let prepared = prepare_claude_full_args_resume(
+                &self.next_session_id().as_ui_id(),
+                &cwd,
+                &base_args,
+                false,
+                resume_id.as_deref(),
+                &[],
+                self.claude_status_enabled,
+            );
+            args = prepared.args;
+            temp_settings_file = prepared.temp_settings_file;
+            temp_mcp_file = prepared.temp_mcp_file;
+            launch_notice = prepared.launch_notice;
+        }
+        append_room_args(&mut args, Some(&launch));
+
+        let id = self.spawn_exact(
+            agent,
+            cwd,
+            program.to_string_lossy().into_owned(),
+            base_args,
+            args,
+            Some((name.to_owned(), env_var.to_owned())),
+            temp_settings_file,
+            temp_mcp_file,
+            Some(launch),
+            Vec::new(),
+            launch_notice,
+            config,
+        )?;
+        self.set_resume_id(id, resume_id);
+        Ok(id)
     }
 
     /// Restore a previously persisted session on startup using the agent's `--continue` /
@@ -924,6 +995,7 @@ impl SessionManager {
                 live_pid: None,
                 temp_settings_file: None,
                 temp_mcp_file: None,
+                room_launch: None,
                 selected_mcps: Vec::new(),
                 descendant_images: Vec::new(),
                 delegates: Vec::new(),
@@ -944,6 +1016,7 @@ impl SessionManager {
                 program.clone(),
                 args.clone(),
                 args.clone(),
+                None,
                 None,
                 None,
                 None,
@@ -993,6 +1066,7 @@ impl SessionManager {
                         live_pid: None,
                         temp_settings_file: None,
                         temp_mcp_file: None,
+                        room_launch: None,
                         selected_mcps: Vec::new(),
                         descendant_images: Vec::new(),
                         delegates: Vec::new(),
@@ -1045,6 +1119,7 @@ impl SessionManager {
                     live_pid: None,
                     temp_settings_file: None,
                     temp_mcp_file: None,
+                    room_launch: None,
                     selected_mcps: Vec::new(),
                     descendant_images: Vec::new(),
                     delegates: Vec::new(),
@@ -1072,6 +1147,9 @@ impl SessionManager {
         resume_id: Option<String>,
         config: TerminalConfig,
     ) -> Result<SpawnOutcome, String> {
+        if agent == AgentKind::Agy {
+            remove_leftover(&cwd);
+        }
         let Some(path) = resolve_agent_executable(name, env_var) else {
             self.next_id += 1;
             let id = SessionId(self.next_id);
@@ -1101,6 +1179,7 @@ impl SessionManager {
                 live_pid: None,
                 temp_settings_file: None,
                 temp_mcp_file: None,
+                room_launch: None,
                 selected_mcps: Vec::new(),
                 descendant_images: Vec::new(),
                 delegates: Vec::new(),
@@ -1154,6 +1233,7 @@ impl SessionManager {
             Some((name.to_owned(), env_var.to_owned())),
             temp_settings_file,
             temp_mcp_file,
+            None,
             Vec::new(),
             launch_notice,
             config,
@@ -1209,6 +1289,7 @@ impl SessionManager {
             None,
             None,
             None,
+            None,
             Vec::new(),
             None,
             config,
@@ -1226,6 +1307,7 @@ impl SessionManager {
         lookup: Option<(String, String)>,
         temp_settings_file: Option<PathBuf>,
         temp_mcp_file: Option<PathBuf>,
+        room_launch: Option<RoomLaunch>,
         selected_mcps: Vec<String>,
         launch_notice: Option<String>,
         config: TerminalConfig,
@@ -1279,6 +1361,7 @@ impl SessionManager {
             live_pid,
             temp_settings_file,
             temp_mcp_file,
+            room_launch,
             selected_mcps,
             descendant_images: Vec::new(),
             delegates: Vec::new(),
@@ -1412,7 +1495,7 @@ impl SessionManager {
 
         let next_mcps = selected_mcps.unwrap_or_else(|| s.selected_mcps.clone());
 
-        let (args, temp_settings_file, temp_mcp_file, launch_notice) =
+        let (mut args, temp_settings_file, temp_mcp_file, launch_notice) =
             if s.info.agent == AgentKind::Claude {
                 let prepared = prepare_claude_full_args_resume(
                     &s.info.id.as_ui_id(),
@@ -1441,6 +1524,7 @@ impl SessionManager {
                     None,
                 )
             };
+        append_room_args(&mut args, s.room_launch.as_ref());
 
         // Terminate ONLY this session's previous process before spawning replacement.
         s.terminal = None;
@@ -1527,7 +1611,7 @@ impl SessionManager {
                 .into_iter()
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect::<Vec<_>>();
-            let (args, temp_settings_file, temp_mcp_file, launch_notice) =
+            let (mut args, temp_settings_file, temp_mcp_file, launch_notice) =
                 if s.info.agent == AgentKind::Claude {
                     let prepared = prepare_claude_full_args(
                         &s.info.id.as_ui_id(),
@@ -1546,6 +1630,7 @@ impl SessionManager {
                 } else {
                     (base_args.clone(), None, None, None)
                 };
+            append_room_args(&mut args, s.room_launch.as_ref());
             let terminal = spawn_term_session(
                 s.info.agent,
                 SpawnOptions {
@@ -1586,7 +1671,7 @@ impl SessionManager {
             return Ok(());
         }
         if s.info.agent == AgentKind::Claude {
-            let prepared = prepare_claude_full_args(
+            let mut prepared = prepare_claude_full_args(
                 &s.info.id.as_ui_id(),
                 &s.command.cwd,
                 &s.command.base_args,
@@ -1594,6 +1679,7 @@ impl SessionManager {
                 &s.selected_mcps,
                 claude_status_enabled,
             );
+            append_room_args(&mut prepared.args, s.room_launch.as_ref());
             let terminal = spawn_term_session(
                 AgentKind::Claude,
                 SpawnOptions {
@@ -1663,6 +1749,7 @@ impl SessionManager {
         let mut removed = self.sessions.remove(index);
         removed.terminal = None;
         removed.live_pid = None;
+        removed.room_launch = None;
         removed.cleanup_temp_files();
         true
     }
@@ -1761,6 +1848,7 @@ impl SessionManager {
             s.info.ram_bytes = None;
             s.descendant_images.clear();
             s.delegates.clear();
+            s.room_launch = None;
             s.cleanup_temp_files();
         }
     }
@@ -2433,6 +2521,9 @@ mod windows {
 pub const RAM_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 
 #[cfg(test)]
+pub(crate) static CONPTY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     #[cfg(windows)]
     #[test]
@@ -2469,10 +2560,7 @@ mod tests {
     }
 
     use super::*;
-    use std::sync::Mutex;
     use std::time::Instant;
-
-    static CONPTY_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn source_files_have_no_utf8_mojibake_or_bom() {
