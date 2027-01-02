@@ -1652,34 +1652,45 @@ mod tests {
 
     #[test]
     fn a_job_given_during_an_external_turn_stays_external_after_reopening() {
-        let (mut room, sen, ortak, _, ortak_seat, bidik, _) = make_rich_room();
-        let jole = room.add_agent(sen, AgentKind::Agy, "Jöle").unwrap();
-        room.set_activity(jole, Activity::Idle).unwrap();
-        room.post(ortak_seat, "@Bıdık bunu Jöle'ye ver", 10)
-            .unwrap();
-        assert!(room.poll_wakes(10)[0].external);
-        room.read(bidik).unwrap();
-        let id = room
-            .give_work(bidik, jole, 1, "test", "src/login/tests", 11)
-            .unwrap();
-        room.answer_handoff(sen, id, true, 12).unwrap();
+        // With an open switch the job is released at once, otherwise by the owner's card.
+        for open in [false, true] {
+            let (mut room, sen, ortak, _, ortak_seat, bidik, _) = make_rich_room();
+            let jole = room.add_agent(sen, AgentKind::Agy, "Jöle").unwrap();
+            room.set_activity(jole, Activity::Idle).unwrap();
+            let permissions = AgentPermissions {
+                external_requests: open,
+                commands: false,
+            };
+            room.set_permissions(sen, jole, permissions).unwrap();
+            room.post(ortak_seat, "@Bıdık bunu Jöle'ye ver", 10)
+                .unwrap();
+            assert!(room.poll_wakes(10)[0].external);
+            room.read(bidik).unwrap();
+            let id = room
+                .give_work(bidik, jole, 1, "test", "src/login/tests", 11)
+                .unwrap();
+            if !open {
+                room.answer_handoff(sen, id, true, 12).unwrap();
+            }
+            assert_eq!(room.handoffs()[0].state, HandoffState::Offered);
 
-        let mut back = Room::from_json(&room.to_json()).unwrap();
-        back.confirm_permissions(sen).unwrap();
-        back.confirm_permissions(ortak).unwrap();
-        back.set_activity(jole, Activity::Idle).unwrap();
-        back.poll_wakes(13);
-        back.read(jole).unwrap();
-        back.end_turn(jole).unwrap();
-        back.answer_handoff(sen, id, true, 14).unwrap();
-        let wakes = back.poll_wakes(14);
-        assert_eq!(wakes.len(), 1);
-        assert!(wakes[0].external);
-        assert!(matches!(
-            back.gate(jole, Action::Command),
-            Ok(Gate::AskOwner { .. })
-        ));
-        assert_eq!(back.requests()[0].asked_by, "Ortak");
+            let mut back = Room::from_json(&room.to_json()).unwrap();
+            back.confirm_permissions(sen).unwrap();
+            back.confirm_permissions(ortak).unwrap();
+            back.set_activity(jole, Activity::Idle).unwrap();
+            back.poll_wakes(13);
+            back.read(jole).unwrap();
+            back.end_turn(jole).unwrap();
+            back.answer_handoff(sen, id, true, 14).unwrap();
+            let wakes = back.poll_wakes(14);
+            assert_eq!(wakes.len(), 1);
+            assert!(wakes[0].external);
+            assert!(matches!(
+                back.gate(jole, Action::Command),
+                Ok(Gate::AskOwner { .. })
+            ));
+            assert_eq!(back.requests()[0].asked_by, "Ortak");
+        }
     }
 
     #[test]
