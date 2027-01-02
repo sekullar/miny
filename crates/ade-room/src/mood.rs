@@ -75,6 +75,11 @@ pub enum Display {
     Idle,
 }
 
+/// Cuts `text` to at most `max` characters.
+pub(crate) fn clip(text: &str, max: usize) -> String {
+    text.trim().chars().take(max).collect()
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MoodState {
     pub(crate) work: Work,
@@ -193,7 +198,8 @@ impl Room {
         if rt.mood.quota_out {
             return Ok(Display::QuotaOut);
         }
-        if rt.activity == Activity::WaitingApproval {
+        let asking = self.gates.requests.iter().any(|r| r.agent == seat);
+        if asking || rt.activity == Activity::WaitingApproval {
             return Ok(Display::WaitingApproval);
         }
         if let Some((mood, started_ms)) = rt.mood.active_mood

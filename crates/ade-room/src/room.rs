@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::gate::{GateState, Turn};
 use crate::mood::MoodState;
 use crate::plan::{FolderState, Plan, ProjectCard, TaskState};
 use crate::seat::{
@@ -44,6 +45,8 @@ pub struct Message {
     pub at_ms: u64,
     /// Whether this message originated from an external-request turn.
     pub external: bool,
+    /// Who started the external request, when `external` is set.
+    pub asked_by: Option<String>,
 }
 
 /// One page of messages returned by [`Room::read`].
@@ -94,12 +97,14 @@ pub(crate) struct SeatRuntime {
     pub(crate) unread_own_tags: Vec<(u64, SeatId)>,
     pub(crate) granted_upto: u64,
     pub(crate) mood: MoodState,
+    pub(crate) turn: Option<Turn>,
 }
 
 /// Pure state machine governing a shared Miny room.
 #[derive(Clone, Debug)]
 pub struct Room {
     pub(crate) host: PersonId,
+    pub(crate) gates: GateState,
     pub(crate) people: BTreeMap<PersonId, PersonState>,
     pub(crate) seats: Vec<Seat>,
     pub(crate) runtime: BTreeMap<SeatId, SeatRuntime>,
@@ -161,6 +166,7 @@ impl Room {
             runtime,
             messages: Vec::new(),
             total_message_bytes: 0,
+            gates: GateState::default(),
             next_person_id: 2,
             next_seat_id: 2,
             next_seq: 1,
@@ -374,6 +380,9 @@ impl Room {
             return Err(RoomError::NoSuchSeat);
         };
         rt.activity = activity;
+        if activity == Activity::Absent {
+            self.drop_turn(seat);
+        }
         Ok(())
     }
 
@@ -405,8 +414,9 @@ impl Room {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
 
-        // Turn-scoped external propagation is added in Task 7; messages start non-external here.
-        let msg_external = false;
+        // A message written while serving an external request carries that request on.
+        let asked_by = self.external_turn(from).map(|t| t.asked_by.clone());
+        let msg_external = asked_by.is_some();
 
         self.total_message_bytes = self.total_message_bytes.saturating_add(text.len());
         self.messages.push(Message {
@@ -416,6 +426,7 @@ impl Room {
             text: text.to_owned(),
             at_ms: now_ms,
             external: msg_external,
+            asked_by,
         });
         self.prune_messages();
 
@@ -504,6 +515,11 @@ impl Room {
             // All messages in (cursor, granted_upto] were pruned from the log.
             granted_upto
         };
+        // Reading somebody else's tag outside its wake still counts as serving that request.
+        let external_seq = self.runtime.get(&seat).map_or(0, |rt| rt.external_tag_seq);
+        if external_seq > cursor && external_seq <= new_cursor {
+            self.start_turn(seat, new_cursor, true);
+        }
         if let Some(target_mut) = self.seats.get_mut(idx) {
             target_mut.cursor = new_cursor;
         }
@@ -524,6 +540,9 @@ impl Room {
     }
 
     /// Computes all agent wakes due at `now_ms`. Each emitted wake is consumed and not repeated.
+    ///
+    /// A wake also starts the agent's turn, so the external gate is armed before the agent reads
+    /// anything. The host ends it with [`Room::end_turn`] when the agent is idle again.
     pub fn poll_wakes(&mut self, now_ms: u64) -> Vec<Wake> {
         if let Some(since) = self.quiet_since_ms
             && now_ms < since
@@ -599,6 +618,9 @@ impl Room {
             });
         }
 
+        for wake in &wakes {
+            self.start_turn(wake.seat, wake.upto, wake.external);
+        }
         wakes
     }
 
@@ -654,6 +676,7 @@ impl Room {
     fn remove_seat_internal(&mut self, seat: SeatId) {
         self.seats.retain(|s| s.id != seat);
         self.runtime.remove(&seat);
+        self.gates.forget_seat(seat);
 
         // Any unread tag posted by the now-absent seat becomes external.
         for rt in self.runtime.values_mut() {
