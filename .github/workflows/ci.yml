@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [ortak-oda]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain
+      - run: cargo test --workspace --no-fail-fast
+
+  macos:
+    # Lists what still has to be ported; it is not expected to pass yet.
+    runs-on: macos-latest
+    timeout-minutes: 45
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain
+      - name: Check every crate
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo check --workspace --keep-going --message-format short 2>&1 | tee mac-check.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-check
+          path: mac-check.txt
