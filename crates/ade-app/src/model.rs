@@ -11264,11 +11264,13 @@ mod tests {
         };
         let mut model = AppModel::new(Arc::new(|| {}));
         let program = if program == "codex" { "codex.cmd".to_owned() } else { program };
-        model.reduce(AppEvent::SpawnCustom { agent, cwd: cwd.into(), program, args: vec![] });
+        let args = std::env::var("MINY_GUARD_ARGS").unwrap_or_default();
+        let args = args.split_whitespace().map(str::to_owned).collect();
+        model.reduce(AppEvent::SpawnCustom { agent, cwd: cwd.into(), program, args });
         let id = model.active_session.expect("session");
         let count = |m: &AppModel| m.manager.session(id).unwrap().terminal().unwrap().wake_count();
         let mut last = (count(&model), 0);
-        for tick in 0..350 {
+        for tick in 0..300 {
             std::thread::sleep(Duration::from_millis(100));
             let now = count(&model);
             if now != last.0 {
