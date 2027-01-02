@@ -201,10 +201,7 @@ fn handle_line(
         ));
     };
 
-    if method.starts_with("notifications/") {
-        return None;
-    }
-    let req_id = id?;
+    let req_id = id?; // a notification gets no answer
     let params = msg.get("params");
 
     match method {
@@ -584,6 +581,21 @@ mod tests {
             .and_then(|i| i.get("text"))
             .and_then(Value::as_str);
         assert_eq!(text, Some(NO_REPLY));
+    }
+
+    #[test]
+    fn only_a_key_file_of_this_version_is_used() {
+        let path = temp_key_path("version");
+        for (version, used) in [(1, true), (2, false)] {
+            let key = "a".repeat(64);
+            fs::write(
+                &path,
+                format!(r#"{{"v":{version},"port":5,"key":"{key}"}}"#),
+            )
+            .unwrap();
+            assert_eq!(read_key_file(&path).is_some(), used);
+        }
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

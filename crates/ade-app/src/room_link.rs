@@ -1224,6 +1224,17 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_that_is_too_long_is_replaced() {
+        let dir = GuardDir::new("long");
+        let on_call = |call: RoomCall| {
+            let _ = call.reply.send(Ok("a".repeat(MAX_RESPONSE_BYTES)));
+        };
+        let link = RoomLink::start(dir.path().to_path_buf(), Arc::new(on_call)).unwrap();
+        let key = link.register(SessionId(1)).unwrap();
+        assert_eq!(mcp_call(&key, "room_read", Value::object(vec![])), (true, REPLY_TOO_LONG.to_owned()));
+    }
+
+    #[test]
     fn an_unanswered_call_times_out() {
         let dir = GuardDir::new("timeout");
         type ReplyTx = SyncSender<Result<String, String>>;
