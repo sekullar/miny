@@ -11388,6 +11388,21 @@ while ($sw.ElapsedMilliseconds -lt 12000 -and $chunks -lt 4) {{\n\
             .term
             .clone();
 
+        // The shell draws its first screen in its own time and would wipe what the test writes.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            {
+                use ade_term::alacritty_terminal::index::Column;
+                let guard = term.lock();
+                let cursor = guard.grid().cursor.point;
+                if cursor.column.0 > 0 && guard.grid()[cursor.line][Column(0)].c == '>' {
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "the shell never showed its prompt");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
         // Fill 300 lines of scrollback history
         {
             let mut guard = term.lock();
