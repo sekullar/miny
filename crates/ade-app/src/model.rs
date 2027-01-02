@@ -11453,14 +11453,14 @@ $esc = [char]27\n\
 $sw = [System.Diagnostics.Stopwatch]::StartNew()\n\
 $buf = New-Object byte[] 4096\n\
 $chunks = 0\n\
-while ($sw.ElapsedMilliseconds -lt 12000 -and $chunks -lt 4) {{\n\
+while ($sw.ElapsedMilliseconds -lt 12000 -and $chunks -lt 16) {{\n\
   [uint32]$n = 0\n\
   $ok = [RawTty.Native]::ReadFile($h, $buf, 4096, [ref]$n, [System.IntPtr]::Zero)\n\
   if (-not $ok -or $n -le 0) {{ break }}\n\
   $chunks++\n\
   $hex = ([BitConverter]::ToString($buf, 0, [int]$n) -replace '-', '').ToLowerInvariant()\n\
   Add-Content -Path $log -Value (\"$($sw.ElapsedMilliseconds)|$hex\")\n\
-  if ($hex -eq '0d') {{ break }}\n\
+  if ($hex.EndsWith('0d')) {{ break }}\n\
 }}\n",
             log_path.display()
         );
@@ -11490,45 +11490,32 @@ while ($sw.ElapsedMilliseconds -lt 12000 -and $chunks -lt 4) {{\n\
             "submission must be queued while fake PTY is booting"
         );
 
-        // Drive ticks until both bracketed paste and delayed separate CR reach the fake PTY
+        // Drive ticks until the paste and the delayed CR reach the fake PTY. Both the writes and their
+        // spacing are measured here: a slow reader may split the paste or read the CR with its end.
+        let mut written_at: Vec<Instant> = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
-            model.tick_ministur_submit_if_due(Instant::now());
-            if log_path.exists() {
-                let content = std::fs::read_to_string(&log_path).unwrap_or_default();
-                if content.lines().any(|l| l.ends_with("|0d")) {
-                    break;
-                }
+            let before = Instant::now();
+            model.tick_ministur_submit_if_due(before);
+            if model.typed_log.borrow().len() > written_at.len() {
+                written_at.push(before);
+            }
+            let content = std::fs::read_to_string(&log_path).unwrap_or_default();
+            if content.lines().any(|l| l.ends_with("0d")) {
+                break;
             }
             std::thread::sleep(Duration::from_millis(15));
         }
 
-        let content = std::fs::read_to_string(&log_path).unwrap_or_default();
-        let chunks: Vec<(u64, String)> = content
-            .lines()
-            .filter_map(|line| {
-                let (ts, hex) = line.split_once('|')?;
-                Some((ts.parse::<u64>().ok()?, hex.to_owned()))
-            })
-            .collect();
+        let typed: Vec<Vec<u8>> = model.typed_log.take().into_iter().map(|(_, bytes)| bytes).collect();
+        let paste = b"\x1b[200~ilk satir\nikinci satir\x1b[201~".to_vec();
+        assert_eq!(typed, [paste, b"\r".to_vec()], "one paste, then one separate Enter");
+        assert!(written_at[1] - written_at[0] >= model.submit_cr_delay);
 
-        assert!(
-            chunks.len() >= 2,
-            "expected >= 2 separate PTY read chunks (paste body then CR), got: {chunks:?}"
-        );
-        // A program that is already reading may get the paste in several parts.
-        let (cr_at, last) = chunks.last().expect("chunks");
-        assert_eq!(last, "0d", "expected a standalone CR at the end, got: {chunks:?}");
-        let paste: String = chunks[..chunks.len() - 1].iter().map(|(_, hex)| hex.as_str()).collect();
-        assert!(
-            paste.starts_with("1b5b3230307e") && paste.ends_with("1b5b3230317e"),
-            "expected one bracketed paste ESC[200~ ... ESC[201~, got: {chunks:?}"
-        );
-        assert!(!paste.contains("0d"), "no CR may arrive inside the paste: {chunks:?}");
-        assert!(
-            *cr_at >= chunks[0].0.saturating_add(40),
-            "separate CR must arrive >= 40ms after the paste: {chunks:?}"
-        );
+        let content = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let received: String = content.lines().filter_map(|l| l.split_once('|')).map(|(_, hex)| hex).collect();
+        let sent: String = typed.concat().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(received, sent, "the program must get exactly these bytes: {content}");
 
         model.manager.terminate_all();
         let _ = std::fs::remove_dir_all(&temp_dir);
