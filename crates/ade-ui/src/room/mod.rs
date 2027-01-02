@@ -6,12 +6,15 @@ mod dialogs;
 
 use std::sync::Arc;
 
+use ade_core::Rect;
+
 use crate::sample::MinisturBlock;
+use crate::scrollbar::ScrollMetrics;
 use crate::state::AgentKind;
 
 pub use dialogs::{
-    AddAgentDialog, Field, MAX_LISTED_ROOMS, Permission, PermissionDialog, PermissionRow, RoomDialog,
-    StartDialog,
+    AddAgentDialog, Field, MAX_LISTED_ROOMS, MenuItem, Permission, PermissionDialog, PermissionRow, RoomDialog,
+    RoomMenu, StartDialog,
 };
 
 /// Most rows a view receives; older ones are fetched with [`crate::HitTarget::RoomOlder`].
@@ -23,6 +26,8 @@ pub enum Avatar {
     Me,
     Partner,
     Agent(AgentKind),
+    /// Somebody who has left the room.
+    Left,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,4 +163,9 @@ pub struct RoomData {
 pub struct RoomTab {
     pub name: String,
     pub active: bool,
+}
+
+/// The conversation's visible part of `content` and how far it can scroll, without a painter.
+pub fn compute_room_scroll_metrics_approx(content: Rect, _data: &RoomData) -> (Rect, ScrollMetrics) {
+    (content, ScrollMetrics { total: 0.0, visible: content.h, offset_from_bottom: 0.0 })
 }

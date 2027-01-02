@@ -2148,6 +2148,7 @@ fn mark_target_region(target: &HitTarget, dmg: &mut MotionDamage) {
         | HitTarget::ConfirmOk
         | HitTarget::ConfirmCancel
         | HitTarget::Toast
+        | HitTarget::RoomMenuItem(_)
         | HitTarget::RoomDialog
         | HitTarget::RoomDialogClose
         | HitTarget::RoomDialogField(_)

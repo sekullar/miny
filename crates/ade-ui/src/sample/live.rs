@@ -150,6 +150,7 @@ pub fn ui_state_code() -> UiState {
         remote_panel: None,
         room_tab: None,
         room_dialog: None,
+        room_menu: None,
         window_button_hover: [0.0; 3],
         window_button_pressed: [false; 3],
         sessions: sessions_default_code(),

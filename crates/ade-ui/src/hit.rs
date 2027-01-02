@@ -183,6 +183,8 @@ pub enum HitTarget {
     /// Switches the agent in this seat between tagged and free.
     RoomSeatMode(u32),
     RoomSeatMenu(u32),
+    /// Entry of the open seat menu.
+    RoomMenuItem(usize),
     RoomAddAgent,
     /// Loads the messages before the first one shown.
     RoomOlder,

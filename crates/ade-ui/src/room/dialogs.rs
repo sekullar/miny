@@ -73,3 +73,19 @@ pub enum Permission {
     Requests,
     Commands,
 }
+
+/// Small menu of a seat.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoomMenu {
+    pub seat: u32,
+    /// Where it was opened; kept inside the window when drawn.
+    pub anchor: (f32, f32),
+    pub items: Vec<MenuItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuItem {
+    pub label: String,
+    /// Takes something away; drawn in the error color.
+    pub danger: bool,
+}
