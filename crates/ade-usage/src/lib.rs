@@ -1082,6 +1082,10 @@ mod tests {
             r#"{"updated_at":1800000200,"context_window":{"remaining_percentage":64},"rate_limits":{"five_hour":{"used_percentage":25,"resets_at":1800005000}}}"#,
         )
         .unwrap();
+        // Same length as before, so only the time tells them apart; a coarse clock can give both
+        // writes the same one.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+        fs::File::options().write(true).open(status_dir.join("s1.json")).unwrap().set_modified(later).unwrap();
         let second = tracker
             .poll_local()
             .expect("updated file triggers snapshot");
