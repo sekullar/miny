@@ -52,7 +52,7 @@ Gereksinimler: Windows, güncel bir kararlı Rust araç zinciri (edition 2024) v
 cargo build --release
 ```
 
-Uygulama `target\release\ade-app.exe`. Aynı klasörde derlenen `miny-status.exe`'yi yanında tut: Claude Code'un durum satırı kotayı Miny'ye onunla bildirir.
+Uygulama `target\release\ade-app.exe`. Aynı klasörde derlenen `miny-status.exe` ve `miny-room.exe` dosyalarını yanında tut: Claude Code'un durum satırı kotayı `miny-status.exe` ile bildirir, ortak odadaki ajanlar da Miny'ye `miny-room.exe` üzerinden bağlanır.
 
 ```powershell
 cargo test --workspace

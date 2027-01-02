@@ -1,0 +1,8 @@
+[package]
+name = "miny-room"
+version = "0.1.9-7"
+edition = "2024"
+
+[dependencies]
+ade-remote = { path = "../ade-remote" }
+ade-room = { path = "../ade-room" }

@@ -52,7 +52,7 @@ Requirements: Windows, a recent stable Rust toolchain (edition 2024) and the MSV
 cargo build --release
 ```
 
-The app is `target\release\ade-app.exe`. Keep `miny-status.exe` (built in the same folder) next to it: Claude Code's status line uses it to report quota to Miny.
+The app is `target\release\ade-app.exe`. Keep `miny-status.exe` and `miny-room.exe` (built in the same folder) next to it: Claude Code's status line uses `miny-status.exe` to report quota to Miny, and agents in a shared room use `miny-room.exe` as their local MCP bridge.
 
 ```powershell
 cargo test --workspace
@@ -71,6 +71,7 @@ Workspace layout:
 | `ade-usage` | local quota / context readers for Claude, Codex, agy |
 | `ade-app` | the application (winit + softbuffer) |
 | `miny-status` | tiny helper binary for Claude Code's status line |
+| `miny-room` | tiny local MCP bridge binary for agents in a shared room |
 
 Design notes live in [`docs/`](docs/) (architecture, display-list API, measurements, data sources; currently written in Turkish).
 

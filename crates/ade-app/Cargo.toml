@@ -15,3 +15,6 @@ ade-ui = { path = "../ade-ui" }
 ade-usage = { path = "../ade-usage" }
 softbuffer = "0.4.8"
 winit = "0.30.13"
+
+[dev-dependencies]
+miny-room = { path = "../miny-room" }

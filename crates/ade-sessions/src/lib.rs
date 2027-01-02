@@ -2052,7 +2052,7 @@ pub fn match_mcp_servers_to_processes(
             !stem.is_empty()
                 && !matches!(
                     stem.as_str(),
-                    "conhost" | "openconsole" | "cmd" | "claude" | "miny-status"
+                    "conhost" | "openconsole" | "cmd" | "claude" | "miny-status" | "miny-room"
                 )
         })
         .collect();
@@ -2482,11 +2482,13 @@ mod tests {
             .to_path_buf();
         let targets = [
             crates_root.join("ade-app").join("src"),
+            crates_root.join("ade-room").join("src"),
             crates_root.join("ade-sessions").join("src"),
             crates_root.join("ade-state").join("src"),
             crates_root.join("ade-term").join("src"),
             crates_root.join("ade-ui").join("src"),
             crates_root.join("ade-usage").join("src"),
+            crates_root.join("miny-room").join("src"),
             crates_root.join("miny-status").join("src"),
         ];
         // Double-encoded UTF-8 mojibake lead characters (Latin-1 A-tilde, A-diaeresis, A-ring).

@@ -6,7 +6,7 @@ Unicode true
   !define VERSION "0.0.0"
 !endif
 !ifndef BUILD_DIR
-  !error "Pass /DBUILD_DIR=<folder containing ade-app.exe and miny-status.exe>"
+  !error "Pass /DBUILD_DIR=<folder containing ade-app.exe, miny-status.exe and miny-room.exe>"
 !endif
 
 !define APPNAME "Miny"
@@ -51,6 +51,7 @@ Section "Miny"
   File "..\THIRD_PARTY_NOTICES.md"
   SetOutPath "$INSTDIR\bin"
   File "${BUILD_DIR}\miny-status.exe"
+  File "${BUILD_DIR}\miny-room.exe"
 
   WriteUninstaller "$INSTDIR\Uninstall Miny.exe"
 
@@ -75,6 +76,7 @@ Section "Uninstall"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
   Delete "$INSTDIR\bin\miny-status.exe"
+  Delete "$INSTDIR\bin\miny-room.exe"
   RMDir "$INSTDIR\bin"
   Delete "$INSTDIR\Uninstall Miny.exe"
   RMDir "$INSTDIR"

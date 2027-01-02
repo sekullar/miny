@@ -14,6 +14,7 @@ mod console;
 mod design_demo;
 mod room_files;
 mod room_host;
+mod room_link;
 mod room_text;
 mod room_view;
 mod sound;
