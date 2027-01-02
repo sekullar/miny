@@ -55,6 +55,8 @@ pub enum MainContent {
         sessions: Vec<WelcomeSession>,
         unexpected_close: bool,
     },
+    /// The shared room's conversation, plan and composer.
+    Room(crate::room::RoomData),
 }
 
 #[derive(Debug, Clone)]
@@ -77,7 +79,7 @@ impl MainContent {
             }
             MainContent::CodeTerminal(_) => CODE_INPUT_HEIGHT,
             MainContent::Ministur(data) => ministur_input_height(data),
-            MainContent::Welcome { .. } => 0.0,
+            MainContent::Welcome { .. } | MainContent::Room(_) => 0.0,
         }
     }
 }
@@ -665,6 +667,7 @@ where
                 draw_code_input_bar(dl, painter, theme, layout.input_box, bar);
             }
         }
+        MainContent::Room(_) => {}
         MainContent::CodeTerminal(data) => {
             draw_code_terminal(dl, painter, theme, layout.content, layout.input_box, data);
         }

@@ -607,6 +607,10 @@ pub struct UiState {
     pub features: Vec<FeatureEntry>,
     /// Open remote-management pop-up.
     pub remote_panel: Option<RemotePanelData>,
+    /// Tab of the open shared room.
+    pub room_tab: Option<crate::room::RoomTab>,
+    /// Open pop-up of the shared room.
+    pub room_dialog: Option<crate::room::RoomDialog>,
     /// Animated hover amount for minimize, maximize, and close controls.
     pub window_button_hover: [f32; 3],
     pub window_button_pressed: [bool; 3],
@@ -713,6 +717,8 @@ impl Default for UiState {
             settings_panel: None,
             features: Vec::new(),
             remote_panel: None,
+            room_tab: None,
+            room_dialog: None,
             gpu_prompt: None,
             header_override: None,
             ram_warning_threshold_bytes: RAM_HIGH_THRESHOLD_BYTES,
@@ -883,6 +889,8 @@ impl UiState {
             settings_panel: None,
             features: Vec::new(),
             remote_panel: None,
+            room_tab: None,
+            room_dialog: None,
             gpu_prompt: legacy.gpu_prompt,
             header_override: Some(legacy.header),
             ram_warning_threshold_bytes: RAM_HIGH_THRESHOLD_BYTES,

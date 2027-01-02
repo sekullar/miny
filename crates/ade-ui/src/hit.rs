@@ -177,6 +177,36 @@ pub enum HitTarget {
     ScrollThumb,
     /// Main terminal content area (`layout.content`).
     Terminal,
+    /// The shared room's tab.
+    RoomTab,
+    RoomSend,
+    /// Switches the agent in this seat between tagged and free.
+    RoomSeatMode(u32),
+    RoomSeatMenu(u32),
+    RoomAddAgent,
+    /// Loads the messages before the first one shown.
+    RoomOlder,
+    /// Lets the agents go on among themselves.
+    RoomResume,
+    RoomApprovePlan,
+    /// Shows or hides the plan in a narrow window.
+    RoomPlanToggle,
+    /// Nickname offered while a tag is typed.
+    RoomSuggestion(usize),
+    RoomComposer,
+    RoomClose,
+    /// Body of a room pop-up (swallows clicks).
+    RoomDialog,
+    RoomDialogClose,
+    RoomDialogField(usize),
+    /// Earlier room in the list.
+    RoomDialogRoom(usize),
+    RoomDialogKind(crate::AgentKind),
+    RoomDialogBrowse,
+    RoomDialogRecent(usize),
+    RoomDialogPermission(u32, crate::room::Permission),
+    /// Create the room, add the agent or enter.
+    RoomDialogOk,
     /// Non-interactive / modal backdrop area that swallows clicks behind overlays.
     None,
 }
@@ -194,6 +224,8 @@ impl HitTarget {
                 | HitTarget::McpPanel
                 | HitTarget::SettingsPanel
                 | HitTarget::RemotePanel
+                | HitTarget::RoomDialog
+                | HitTarget::RoomComposer
                 | HitTarget::QuotaPopover
                 | HitTarget::WelcomeStart
         )

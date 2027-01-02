@@ -12,6 +12,7 @@ pub mod primitives;
 pub mod quota;
 pub mod remote_panel;
 pub mod render;
+pub mod room;
 pub mod sample;
 pub mod screens;
 pub mod scrollbar;

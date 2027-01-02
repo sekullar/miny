@@ -2065,6 +2065,7 @@ fn mark_target_region(target: &HitTarget, dmg: &mut MotionDamage) {
         HitTarget::Tab(_)
         | HitTarget::TabClose(_)
         | HitTarget::NewTab
+        | HitTarget::RoomTab
         | HitTarget::WindowMinimize
         | HitTarget::WindowMaximize
         | HitTarget::WindowClose
@@ -2076,7 +2077,11 @@ fn mark_target_region(target: &HitTarget, dmg: &mut MotionDamage) {
         | HitTarget::SessionRowMenu(_)
         | HitTarget::AttentionStrip
         | HitTarget::Settings => dmg.sidebar = true,
-        HitTarget::ThemeToggle(_) | HitTarget::McpButton => dmg.session_header = true,
+        HitTarget::ThemeToggle(_)
+        | HitTarget::McpButton
+        | HitTarget::RoomAddAgent
+        | HitTarget::RoomPlanToggle
+        | HitTarget::RoomClose => dmg.session_header = true,
         HitTarget::BannerPrimary | HitTarget::BannerSecondary => dmg.banner = true,
         HitTarget::QuotaProvider(_) | HitTarget::QuotaChip(_) => dmg.quota_strip = true,
         HitTarget::WelcomeStart
@@ -2095,6 +2100,14 @@ fn mark_target_region(target: &HitTarget, dmg: &mut MotionDamage) {
         | HitTarget::MinisturCancelQueued
         | HitTarget::MinisturMascot
         | HitTarget::MinisturAttachmentRemove(_)
+        | HitTarget::RoomSend
+        | HitTarget::RoomSeatMode(_)
+        | HitTarget::RoomSeatMenu(_)
+        | HitTarget::RoomOlder
+        | HitTarget::RoomResume
+        | HitTarget::RoomApprovePlan
+        | HitTarget::RoomSuggestion(_)
+        | HitTarget::RoomComposer
         | HitTarget::TerminalScrollBottom
         | HitTarget::ScrollTrack
         | HitTarget::ScrollThumb => dmg.content = true,
@@ -2135,6 +2148,15 @@ fn mark_target_region(target: &HitTarget, dmg: &mut MotionDamage) {
         | HitTarget::ConfirmOk
         | HitTarget::ConfirmCancel
         | HitTarget::Toast
+        | HitTarget::RoomDialog
+        | HitTarget::RoomDialogClose
+        | HitTarget::RoomDialogField(_)
+        | HitTarget::RoomDialogRoom(_)
+        | HitTarget::RoomDialogKind(_)
+        | HitTarget::RoomDialogBrowse
+        | HitTarget::RoomDialogRecent(_)
+        | HitTarget::RoomDialogPermission(..)
+        | HitTarget::RoomDialogOk
         | HitTarget::None => dmg.overlay = true,
     }
 }
