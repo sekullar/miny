@@ -1638,6 +1638,17 @@ mod tests {
     }
 
     #[test]
+    fn removing_an_agent_keeps_the_room_and_its_file_alike() {
+        let (mut room, sen) = Room::new("Sen");
+        let sen_seat = room.human_seat(sen).unwrap();
+        let bidik = room.add_agent(sen, AgentKind::Claude, "Bıdık").unwrap();
+        room.post(sen_seat, "@Bıdık merhaba", 10).unwrap();
+        room.remove_agent(sen, bidik).unwrap();
+        let back = Room::from_json(&room.to_json()).unwrap();
+        assert_eq!(back.recent(1), room.recent(1));
+    }
+
+    #[test]
     fn tags_of_agents_that_left_do_not_fill_a_message() {
         let (mut room, sen) = Room::new("Sen");
         let sen_seat = room.human_seat(sen).unwrap();

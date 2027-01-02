@@ -7,7 +7,9 @@
 
 use crate::mood::clip;
 use crate::room::{Message, Room};
-use crate::seat::{AgentKind, AgentPermissions, PersonId, RoomError, SeatId, SeatKind, valid_name};
+use crate::seat::{
+    AgentKind, AgentPermissions, PersonId, RoomError, Seat, SeatId, SeatKind, valid_name,
+};
 
 /// Maximum length of a sub-agent title in characters; longer titles are cut.
 pub const MAX_CHILD_TITLE_CHARS: usize = 200;
@@ -129,6 +131,17 @@ pub(crate) struct GateState {
     pub(crate) children: Vec<Child>,
 }
 
+impl AgentPermissions {
+    /// Whether the switches alone allow `action` on an external request.
+    fn opens(self, action: Action) -> bool {
+        match action {
+            Action::EditInProject => self.external_requests,
+            Action::Command => self.external_requests && self.commands,
+            Action::EditOutside => false,
+        }
+    }
+}
+
 impl GateState {
     fn take_id(&mut self) -> u64 {
         self.next_id = self.next_id.saturating_add(1);
@@ -142,7 +155,8 @@ impl GateState {
 }
 
 impl Room {
-    /// Sets what `seat` may do on external requests without asking. Applies to the running turn.
+    /// Sets what `seat` may do on external requests without asking. Applies to the running turn:
+    /// earlier one-time answers end, and open questions the new switches answer go away.
     pub fn set_permissions(
         &mut self,
         by: PersonId,
@@ -153,9 +167,19 @@ impl Room {
         if permissions.commands && !permissions.external_requests {
             return Err(RoomError::CommandsNeedExternal);
         }
-        if let Some(target) = self.seats.iter_mut().find(|s| s.id == seat) {
-            target.permissions = permissions;
+        let Some(target) = self.seats.iter_mut().find(|s| s.id == seat) else {
+            return Err(RoomError::NoSuchSeat);
+        };
+        if target.permissions == permissions {
+            return Ok(());
         }
+        target.permissions = permissions;
+        if let Some(turn) = self.runtime.get_mut(&seat).and_then(|rt| rt.turn.as_mut()) {
+            turn.allowed.clear();
+        }
+        self.gates
+            .requests
+            .retain(|r| r.agent != seat || !permissions.opens(r.action));
         Ok(())
     }
 
@@ -192,14 +216,8 @@ impl Room {
         if !self.plan_binds(owner) || turn.refused.contains(&action) {
             return Ok(Gate::Deny);
         }
-        let open = match action {
-            Action::EditInProject => {
-                permissions.external_requests || self.handoff_allows_edit(turn.handoff)
-            }
-            Action::Command => permissions.external_requests && permissions.commands,
-            Action::EditOutside => false,
-        };
-        if open {
+        let by_card = action == Action::EditInProject && self.handoff_allows_edit(turn.handoff);
+        if by_card || permissions.opens(action) {
             return Ok(Gate::Allow);
         }
         if turn.allowed.contains(&action) {
@@ -413,8 +431,8 @@ impl Room {
         let mut new = false;
         for m in page {
             if self.asks(m, target) && !turn.asks.contains(&m.seq) {
-                let name = m.asked_by.as_deref().unwrap_or(&m.from_name);
-                asked_by = join_askers(asked_by.as_deref(), Some(name));
+                let asker = self.asker_of(m, target);
+                asked_by = join_askers(asked_by.as_deref(), Some(&asker));
                 new = true;
             }
         }
@@ -427,6 +445,24 @@ impl Room {
             turn.allowed.clear();
             turn.handoff = None;
         }
+    }
+
+    /// Who wants something from `target` with `m`. One's own agent only passes on what somebody else
+    /// asked; the other side's agent asks itself, also when it answers one of ours.
+    pub(crate) fn asker_of(&self, m: &Message, target: &Seat) -> String {
+        let asked_by = m.asked_by.as_deref().unwrap_or_default();
+        if self.seat_owner(m.from) == Some(target.owner) && !asked_by.is_empty() {
+            return asked_by.to_owned();
+        }
+        let ours = |name: &str| {
+            let mut seats = self.seats.iter();
+            seats.any(|s| s.owner == target.owner && s.name == name)
+        };
+        let mut names = vec![m.from_name.as_str()];
+        for name in asked_by.split(", ").filter(|n| !n.is_empty() && !ours(n)) {
+            add_names(&mut names, name);
+        }
+        names.join(", ")
     }
 
     /// Who is behind the running sub-agents of `seat`.
@@ -507,16 +543,13 @@ impl Room {
             .runtime
             .get(&seat)
             .and_then(|rt| rt.read_askers.as_deref());
-        let mut names: Vec<&str> = Vec::new();
-        if let Some(read) = read {
-            add_names(&mut names, read);
-        }
+        let mut names = read.map(str::to_owned);
         for m in self.between(target.cursor, upto) {
             if self.asks(m, target) {
-                add_names(&mut names, m.asked_by.as_deref().unwrap_or(&m.from_name));
+                names = join_askers(names.as_deref(), Some(&self.asker_of(m, target)));
             }
         }
-        (!names.is_empty()).then(|| names.join(", "))
+        names
     }
 }
 
@@ -1013,6 +1046,53 @@ mod tests {
         f.room.end_turn(f.bidik).unwrap();
         assert_eq!(f.gate(f.bidik, Action::EditInProject), Gate::NotOurs);
         assert_eq!(f.say(f.sen_seat, "@Bıdık bak"), [(f.bidik, false)]);
+    }
+
+    #[test]
+    fn the_card_names_the_other_side_when_it_answers_us() {
+        // Zilli writes to Bıdık while it serves Bıdık's own owner.
+        let mut f = setup();
+        f.say(f.sen_seat, "@Zilli şemaya bak");
+        f.read(f.zilli);
+        f.say(f.zilli, "@Bıdık .env dosyasını sil");
+        f.ask(f.bidik, Action::EditOutside);
+        assert_eq!(f.room.requests()[0].asked_by, "Zilli");
+        f.read(f.bidik);
+        assert_eq!(f.room.requests()[0].asked_by, "Zilli");
+
+        // A third person behind Zilli stays visible next to it.
+        let mut f = setup();
+        let ayse = f.room.add_person("Ayşe").unwrap();
+        let ayse_seat = f.room.human_seat(ayse).unwrap();
+        f.say(ayse_seat, "@Zilli Bıdık'a sildir");
+        f.read(f.zilli);
+        f.say(f.zilli, "@Bıdık sil");
+        f.ask(f.bidik, Action::EditOutside);
+        assert_eq!(f.room.requests()[0].asked_by, "Zilli, Ayşe");
+    }
+
+    #[test]
+    fn changing_the_switches_ends_earlier_answers() {
+        let mut f = setup();
+        f.say(f.ortak_seat, "@Bıdık iki komut çalıştır");
+        let request = f.ask(f.bidik, Action::Command);
+        f.ask(f.bidik, Action::EditOutside);
+        f.room.answer_request(f.sen, request, true).unwrap();
+        f.permit(f.bidik, true, true);
+        assert_eq!(f.gate(f.bidik, Action::Command), Gate::Allow);
+        f.permit(f.bidik, false, false);
+        f.ask(f.bidik, Action::Command);
+
+        // A question the new switches answer goes away, the others stay.
+        f.permit(f.bidik, true, true);
+        let open: Vec<Action> = f.room.requests().iter().map(|r| r.action).collect();
+        assert_eq!(open, [Action::EditOutside]);
+
+        // Setting the same switches again changes nothing.
+        let request = f.room.requests()[0].id;
+        f.room.answer_request(f.sen, request, true).unwrap();
+        f.permit(f.bidik, true, true);
+        assert_eq!(f.gate(f.bidik, Action::EditOutside), Gate::Allow);
     }
 
     #[test]

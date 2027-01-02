@@ -1161,6 +1161,18 @@ fn run_random_seed(seed: u64, steps: usize) -> usize {
                     }
                     *entry = (*entry).max(w.upto);
                     let known = meant_for(&room, &msg_tagged_seats, w.seat, w.upto);
+                    let foreign = room.recent(usize::MAX).iter().any(|m| {
+                        m.from != w.seat
+                            && !m.withdrawn
+                            && known.contains(&m.seq)
+                            && (relayed.contains(&m.seq)
+                                || seat_owners.get(&m.from) != Some(&s.owner))
+                    });
+                    assert!(
+                        w.external || !foreign,
+                        "seed={seed} step={step}: {:?} woken as if nobody else asked",
+                        w.seat
+                    );
                     known_requests.insert(w.seat, known);
                 }
             }
@@ -1261,8 +1273,23 @@ fn run_random_seed(seed: u64, steps: usize) -> usize {
                         pick_person(&mut rng)
                     };
                     let yes = rng.chance(1, 2);
-                    if room.answer_request(by, req.id, yes).is_ok() && yes {
-                        owner_said_yes.insert((req.agent, req.action));
+                    if room.answer_request(by, req.id, yes).is_ok() {
+                        let owner = seat_owners.get(&req.agent).copied();
+                        assert_eq!(
+                            owner,
+                            Some(by),
+                            "seed={seed} step={step}: answered by somebody else"
+                        );
+                        if yes {
+                            owner_said_yes.insert((req.agent, req.action));
+                        } else {
+                            let again = room.clone().gate(req.agent, req.action);
+                            assert_eq!(
+                                again,
+                                Ok(Gate::Deny),
+                                "seed={seed} step={step}: a no did not hold"
+                            );
+                        }
                     }
                 }
             }
@@ -1555,6 +1582,11 @@ fn run_random_seed(seed: u64, steps: usize) -> usize {
                 granted_upto.clear();
                 for s in room.seats() {
                     if matches!(s.kind, SeatKind::Agent(_)) {
+                        assert_eq!(
+                            s.permissions,
+                            AgentPermissions::default(),
+                            "seed={seed} step={step}: switches must be closed after reopening"
+                        );
                         granted_upto.insert(s.id, s.cursor);
                     }
                 }

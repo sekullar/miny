@@ -539,8 +539,7 @@ impl Room {
         };
         let mut askers = None;
         for m in page.iter().filter(|m| self.asks(m, target)) {
-            let name = m.asked_by.as_deref().unwrap_or(&m.from_name);
-            askers = join_askers(askers.as_deref(), Some(name));
+            askers = join_askers(askers.as_deref(), Some(&self.asker_of(m, target)));
         }
         if let Some(rt) = self.runtime.get_mut(&seat) {
             rt.read_askers = if more {
@@ -664,7 +663,7 @@ impl Room {
             .any(|s| Some(s.id) != ignore && fold_name(&s.name) == folded)
     }
 
-    fn seat_owner(&self, id: SeatId) -> Option<PersonId> {
+    pub(crate) fn seat_owner(&self, id: SeatId) -> Option<PersonId> {
         self.seats.iter().find(|s| s.id == id).map(|s| s.owner)
     }
 
@@ -800,6 +799,9 @@ impl Room {
         self.seats.retain(|s| s.id != seat);
         self.runtime.remove(&seat);
         self.gates.forget_seat(seat);
+        for m in &mut self.messages {
+            m.tagged.retain(|s| *s != seat);
+        }
 
         if let Some(plan) = self.plan.as_mut() {
             for task in &mut plan.tasks {
