@@ -11516,25 +11516,18 @@ while ($sw.ElapsedMilliseconds -lt 12000 -and $chunks -lt 4) {{\n\
             chunks.len() >= 2,
             "expected >= 2 separate PTY read chunks (paste body then CR), got: {chunks:?}"
         );
-        let paste_chunk = chunks
-            .iter()
-            .find(|(_, hex)| hex.contains("1b5b3230307e") && hex.contains("1b5b3230317e"))
-            .expect("expected bracketed paste chunk ESC[200~ ... ESC[201~");
+        // A program that is already reading may get the paste in several parts.
+        let (cr_at, last) = chunks.last().expect("chunks");
+        assert_eq!(last, "0d", "expected a standalone CR at the end, got: {chunks:?}");
+        let paste: String = chunks[..chunks.len() - 1].iter().map(|(_, hex)| hex.as_str()).collect();
         assert!(
-            !paste_chunk.1.ends_with("0d"),
-            "CR (0x0D) must NOT arrive fused inside the paste chunk: {}",
-            paste_chunk.1
+            paste.starts_with("1b5b3230307e") && paste.ends_with("1b5b3230317e"),
+            "expected one bracketed paste ESC[200~ ... ESC[201~, got: {chunks:?}"
         );
-        let cr_chunk = chunks
-            .iter()
-            .rev()
-            .find(|(_, hex)| hex == "0d")
-            .expect("expected standalone 0x0D submit chunk");
+        assert!(!paste.contains("0d"), "no CR may arrive inside the paste: {chunks:?}");
         assert!(
-            cr_chunk.0 >= paste_chunk.0.saturating_add(40),
-            "separate CR must arrive >= 40ms after paste chunk (paste={}ms, cr={}ms)",
-            paste_chunk.0,
-            cr_chunk.0
+            *cr_at >= chunks[0].0.saturating_add(40),
+            "separate CR must arrive >= 40ms after the paste: {chunks:?}"
         );
 
         model.manager.terminate_all();
