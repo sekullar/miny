@@ -11,6 +11,7 @@ pub mod room;
 pub mod seat;
 pub mod store;
 pub mod tags;
+pub mod tools;
 
 pub use gate::{Action, Child, ExternalRecord, Gate, OwnerRequest};
 pub use handoff::{Handoff, HandoffState};
@@ -23,3 +24,4 @@ pub use seat::{
 };
 pub use store::{MAX_ROOM_BYTES, StoreError};
 pub use tags::{Tag, parse_tags};
+pub use tools::{RoomTool, ToolTask, tool_list};
