@@ -185,6 +185,7 @@ impl Room {
         });
         self.required_approvers = self.people.keys().copied().collect();
         self.approvals.clear();
+        self.forget_answers();
 
         Ok(version)
     }
