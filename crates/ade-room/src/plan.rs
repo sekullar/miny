@@ -411,7 +411,6 @@ pub(crate) fn areas_overlap(a: &str, b: &str) -> bool {
 
 /// Returns `true` when both areas are valid and non-empty and `inner` is equal to or nested
 /// inside `outer` (case-insensitive, ordinary Unicode lowercase).
-#[allow(dead_code)] // Used by Task 7b (`handoff.rs`) and unit tests.
 pub(crate) fn area_within(inner: &str, outer: &str) -> bool {
     if validate_area(inner).is_err() || validate_area(outer).is_err() {
         return false;

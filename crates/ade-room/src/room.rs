@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::gate::{GateState, Turn};
+use crate::handoff::HandoffStore;
 use crate::mood::MoodState;
 use crate::plan::{FolderState, Plan, ProjectCard, TaskState};
 use crate::seat::{
@@ -96,6 +97,7 @@ pub(crate) struct SeatRuntime {
     pub(crate) external_tag_seq: u64,
     pub(crate) unread_own_tags: Vec<(u64, SeatId)>,
     pub(crate) granted_upto: u64,
+    pub(crate) last_permissions: Option<AgentPermissions>,
     pub(crate) mood: MoodState,
     pub(crate) turn: Option<Turn>,
 }
@@ -105,6 +107,7 @@ pub(crate) struct SeatRuntime {
 pub struct Room {
     pub(crate) host: PersonId,
     pub(crate) gates: GateState,
+    pub(crate) handoffs: HandoffStore,
     pub(crate) people: BTreeMap<PersonId, PersonState>,
     pub(crate) seats: Vec<Seat>,
     pub(crate) runtime: BTreeMap<SeatId, SeatRuntime>,
@@ -167,6 +170,7 @@ impl Room {
             messages: Vec::new(),
             total_message_bytes: 0,
             gates: GateState::default(),
+            handoffs: HandoffStore::default(),
             next_person_id: 2,
             next_seat_id: 2,
             next_seq: 1,
@@ -677,6 +681,7 @@ impl Room {
         self.seats.retain(|s| s.id != seat);
         self.runtime.remove(&seat);
         self.gates.forget_seat(seat);
+        self.handoffs.cancel_for_seat(seat);
 
         // Any unread tag posted by the now-absent seat becomes external.
         for rt in self.runtime.values_mut() {

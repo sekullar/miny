@@ -106,6 +106,7 @@ pub(crate) struct Turn {
     pub(crate) asked_by: String,
     pub(crate) allowed: Vec<Action>,
     pub(crate) refused: Vec<Action>,
+    pub(crate) handoff: Option<u32>,
 }
 
 /// Room-wide gate state.
@@ -169,7 +170,9 @@ impl Room {
             return Ok(Gate::Deny);
         }
         let open = match action {
-            Action::EditInProject => permissions.external_requests,
+            Action::EditInProject => {
+                permissions.external_requests || self.handoff_allows_edit(turn.handoff)
+            }
             Action::Command => permissions.external_requests && permissions.commands,
             Action::EditOutside => false,
         };
@@ -334,6 +337,11 @@ impl Room {
     /// instead of too rarely. One-time permissions never carry over to the new wake.
     pub(crate) fn start_turn(&mut self, seat: SeatId, upto: u64, external: bool) {
         let previous = self.external_turn(seat).map(|t| t.asked_by.clone());
+        let handoff = if external && previous.is_none() {
+            self.single_handoff_for_wake(seat, upto)
+        } else {
+            None
+        };
         let asked_by = if external {
             self.external_asker(seat, upto)
         } else {
@@ -344,6 +352,7 @@ impl Room {
             rt.turn = Some(Turn {
                 external: external || previous.is_some(),
                 asked_by,
+                handoff,
                 ..Turn::default()
             });
         }

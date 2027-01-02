@@ -4,13 +4,16 @@
 //! with no OS, thread, clock, or I/O dependencies.
 
 pub mod gate;
+pub mod handoff;
 pub mod mood;
 pub mod plan;
 pub mod room;
 pub mod seat;
+pub mod store;
 pub mod tags;
 
 pub use gate::{Action, Child, ExternalRecord, Gate, OwnerRequest};
+pub use handoff::{Handoff, HandoffState};
 pub use mood::{AgentEvent, Display, Mood, Work};
 pub use plan::{FolderState, Plan, ProjectCard, Task, TaskDraft, TaskState};
 pub use room::{Activity, Message, ReadPage, Room, Wake};
@@ -18,4 +21,5 @@ pub use seat::{
     AgentKind, AgentPermissions, PersonId, RoomError, Seat, SeatId, SeatKind, WriteMode, fold_name,
     valid_name,
 };
+pub use store::{MAX_ROOM_BYTES, StoreError};
 pub use tags::{Tag, parse_tags};
