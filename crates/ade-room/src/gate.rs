@@ -329,23 +329,23 @@ impl Room {
         &self.gates.children
     }
 
-    /// Starts a turn, or widens the running one. An external turn stays external until it ends, so
-    /// a host that forgets [`Room::end_turn`] asks too often instead of too rarely.
+    /// Starts a turn for a new wake. If the host never ended the previous one it is replaced, but an
+    /// external turn stays external until [`Room::end_turn`]: a forgetful host asks too often
+    /// instead of too rarely. One-time permissions never carry over to the new wake.
     pub(crate) fn start_turn(&mut self, seat: SeatId, upto: u64, external: bool) {
-        if external && self.external_turn(seat).is_some() {
-            return;
-        }
+        let previous = self.external_turn(seat).map(|t| t.asked_by.clone());
         let asked_by = if external {
             self.external_asker(seat, upto)
         } else {
-            String::new()
+            previous.clone().unwrap_or_default()
         };
+        self.drop_turn(seat);
         if let Some(rt) = self.runtime.get_mut(&seat) {
-            let running = rt.turn.get_or_insert_with(Turn::default);
-            if external {
-                running.external = true;
-                running.asked_by = asked_by;
-            }
+            rt.turn = Some(Turn {
+                external: external || previous.is_some(),
+                asked_by,
+                ..Turn::default()
+            });
         }
     }
 
@@ -595,6 +595,20 @@ mod tests {
         f.read(f.bidik);
         f.room.end_turn(f.bidik).unwrap();
         assert_eq!(f.gate(f.bidik, Action::EditInProject), Gate::NotOurs);
+    }
+
+    #[test]
+    fn one_time_permission_does_not_leak_into_the_next_wake() {
+        let mut f = setup();
+        f.say(f.ortak_seat, "@Bıdık yap");
+        let request = f.ask(f.bidik, Action::EditInProject);
+        f.room.answer_request(f.sen, request, true).unwrap();
+        f.read(f.bidik);
+        assert_eq!(f.gate(f.bidik, Action::EditInProject), Gate::Allow);
+        // No end_turn in between: the new request needs its own answer and names its own asker.
+        f.say(f.zilli, "@Bıdık şunu da yap");
+        assert_ne!(f.ask(f.bidik, Action::EditInProject), request);
+        assert_eq!(f.room.requests()[0].asked_by, "Zilli");
     }
 
     #[test]

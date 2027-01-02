@@ -517,8 +517,8 @@ impl Room {
         };
         // Reading somebody else's tag outside its wake still counts as serving that request.
         let external_seq = self.runtime.get(&seat).map_or(0, |rt| rt.external_tag_seq);
-        if external_seq > cursor && external_seq <= new_cursor {
-            self.start_turn(seat, new_cursor, true);
+        if external_seq > cursor && self.external_turn(seat).is_none() {
+            self.start_turn(seat, external_seq, true);
         }
         if let Some(target_mut) = self.seats.get_mut(idx) {
             target_mut.cursor = new_cursor;
