@@ -10231,6 +10231,7 @@ mod tests {
     #[test]
     fn no_sessions_shows_welcome_and_hover_is_time_based() {
         let mut model = AppModel::new(Arc::new(|| {}));
+        model.motion.reduced_motion = false;
         assert!(matches!(model.ui.content, MainContent::Welcome { .. }));
         model.reduce(AppEvent::WindowPress {
             target: Some(2),
